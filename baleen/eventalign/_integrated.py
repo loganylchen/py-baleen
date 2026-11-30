@@ -15,7 +15,10 @@ After all workers finish, :func:`finalise_run` fits one
 :class:`~baleen.eventalign._calibration.Calibration`, writes
 ``calibration.json``, then each contig's final TSV slice (legacy columns +
 :data:`~baleen.eventalign._aggregation.INTEGRATED_TSV_COLUMNS`) and BAM
-slice (ML = P(site modified) x P(read modified | site modified)).
+slice (ML = P(site modified) x P(read modified | site modified)).  In the
+final TSV ``pvalue`` / ``padj`` are the calibrated combined test; the DTW /
+HMM Fisher test of the legacy columns is kept as ``pvalue_dtw_hmm`` /
+``padj_dtw_hmm``.
 
 Public API
 ----------
@@ -59,6 +62,8 @@ RAW_EXTRA_COLUMNS = [
 ]
 RAW_COLUMNS = _TSV_COLUMNS + RAW_EXTRA_COLUMNS
 FINAL_COLUMNS = _TSV_COLUMNS + INTEGRATED_TSV_COLUMNS
+_PVALUE_COL = _TSV_COLUMNS.index("pvalue")
+_PADJ_COL = _TSV_COLUMNS.index("padj")
 RAW_SUFFIX = ".raw.tsv"
 READS_SUFFIX = ".reads.npz"
 CALIBRATION_FILENAME = "calibration.json"
@@ -210,7 +215,11 @@ def finalise_run(
         with tmp.open("w", newline="") as fh:
             writer = csv.writer(fh, delimiter="\t")
             for i in range(n):
-                writer.writerow(legacy[i] + [
+                row = list(legacy[i])
+                dtw_hmm_p, dtw_hmm_padj = row[_PVALUE_COL], row[_PADJ_COL]
+                row[_PVALUE_COL] = f"{out['pvalue'][sl][i]:.6e}"
+                row[_PADJ_COL] = f"{out['padj'][sl][i]:.6e}"
+                writer.writerow(row + [
                     _fmt(cols["pi_sm"][i], ".6f"),
                     _fmt(cols["llr_sm"][i], ".6g"),
                     _fmt(p_site[i], ".6f"),
@@ -219,8 +228,8 @@ def finalise_run(
                     _fmt(cols["z_dtw"][i], ".6f"),
                     _fmt(cols["z_err"][i], ".6f"),
                     _fmt(out["z_combined"][sl][i], ".6f"),
-                    f"{out['pvalue'][sl][i]:.6e}",
-                    f"{out['padj'][sl][i]:.6e}",
+                    dtw_hmm_p,
+                    dtw_hmm_padj,
                     str(int(cols["n_sm_native"][i])),
                     str(int(cols["n_sm_ivt"][i])),
                 ])

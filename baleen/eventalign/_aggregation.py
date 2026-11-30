@@ -296,7 +296,9 @@ _TSV_COLUMNS = [
 
 
 # Extra columns written by the integrated read model (after the legacy
-# columns); see baleen.eventalign._integrated.
+# columns); see baleen.eventalign._integrated.  With that model ``pvalue`` /
+# ``padj`` hold its combined site test; the DTW / HMM Fisher test they hold
+# otherwise moves to ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``.
 INTEGRATED_TSV_COLUMNS = [
     "stoichiometry_sm",
     "llr_sm",
@@ -306,8 +308,8 @@ INTEGRATED_TSV_COLUMNS = [
     "z_dtw",
     "z_err",
     "z_combined",
-    "pvalue_combined",
-    "padj_combined",
+    "pvalue_dtw_hmm",
+    "padj_dtw_hmm",
     "n_sm_native",
     "n_sm_ivt",
 ]
