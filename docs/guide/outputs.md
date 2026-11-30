@@ -62,7 +62,8 @@ one. The 13 columns above keep their names and order:
 | `n_native`, `n_ivt` | Unchanged: reads with signal at the position. |
 
 `mod_ratio` … `stoichiometry` are `nan` at positions where the model could not
-be fitted (fewer than 5 usable native or IVT reads). Twelve columns follow:
+be fitted (fewer than 5 usable native or IVT reads). The DTW/HMM stages are not
+run in this mode, so their Fisher test is not reported. Ten columns follow:
 
 | Column | Description |
 |--------|-------------|
@@ -71,7 +72,6 @@ be fitted (fewer than 5 usable native or IVT reads). Twelve columns follow:
 | `p_site_sm` | P(site modified), from `llr_sm` against the run's empirical null. |
 | `z_meanpost`, `z_feat`, `z_dtw`, `z_err` | The four components of the combined test (posterior difference, signal-level distance, DTW distance, base-calling errors). |
 | `z_combined` | Their combination (before calibration against the run's null). |
-| `pvalue_dtw_hmm`, `padj_dtw_hmm` | The Fisher test of the DTW/HMM model, for reference. |
 | `n_sm_native`, `n_sm_ivt` | Reads used by the single-molecule model. |
 
 The calibration constants of the run are saved as `calibration.json`.

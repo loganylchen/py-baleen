@@ -213,15 +213,17 @@ def _compute_resume_fingerprint(
             "chemistry": chemistry,
             "backend_version": backend_version,
             "read_model": str(read_model),
-            "model_version": _integrated_model_version() if read_model == "integrated" else None,
+            "model_version": _integrated_versions()[0] if read_model == "integrated" else None,
+            "raw_format_version": _integrated_versions()[1] if read_model == "integrated" else None,
         },
     }
 
 
-def _integrated_model_version() -> str:
-    from baleen.eventalign._integrated import MODEL_VERSION
+def _integrated_versions() -> tuple[str, int]:
+    """Model version and raw per-contig file layout of the integrated read model."""
+    from baleen.eventalign._integrated import MODEL_VERSION, RAW_FORMAT_VERSION
 
-    return MODEL_VERSION
+    return MODEL_VERSION, RAW_FORMAT_VERSION
 
 
 def _validate_resume_compatibility(
@@ -806,6 +808,7 @@ def _process_contig(
     chemistry: Optional[str] = None,
     align_threads: int = 1,
     collect_features: bool = False,
+    main_dtw: bool = True,
 ) -> tuple[str, ContigResult]:
     """Process a single contig: read selection → event alignment → signal extraction → DTW.
 
@@ -849,6 +852,11 @@ def _process_contig(
         block-mean DTW distance to control, base-calling observations) and
         attach it as ``ContigResult.features``.  Costs one extra, cheaper DTW
         pass on 5-sample block means.
+    main_dtw : bool
+        Compute the raw-sample pairwise distance matrices (the input of the
+        DTW / HMM model, and by far the most expensive step).  With ``False``
+        every ``PositionResult.distance_matrix`` is empty; the integrated
+        read model, which only needs the features, runs this way.
     ... (other params match run_pipeline)
 
     Returns
@@ -1006,16 +1014,19 @@ def _process_contig(
 
     # Phase 2: Chunked DTW (split positions into GPU-memory-sized batches)
     if position_data:
-        pbar.set_postfix_str(f"DTW {len(position_data)} pos")
-        pbar.refresh()
-        all_matrices = _run_chunked_dtw(
-            [d[4] for d in position_data],
-            use_cuda=use_cuda,
-            num_cuda_streams=num_cuda_streams,
-            cuda_device=cuda_device,
-            gpu_memory_bytes=gpu_memory_bytes,
-            num_workers=num_workers,
-        )
+        if main_dtw:
+            pbar.set_postfix_str(f"DTW {len(position_data)} pos")
+            pbar.refresh()
+            all_matrices = _run_chunked_dtw(
+                [d[4] for d in position_data],
+                use_cuda=use_cuda,
+                num_cuda_streams=num_cuda_streams,
+                cuda_device=cuda_device,
+                gpu_memory_bytes=gpu_memory_bytes,
+                num_workers=num_workers,
+            )
+        else:
+            all_matrices = [np.zeros((0, 0), dtype=np.float64)] * len(position_data)
 
         # Phase 3: Package results
         for (pos, kmer, nat_names, ivt_names, _sigs), matrix in zip(position_data, all_matrices):
@@ -1200,7 +1211,37 @@ def _process_contig_streaming(
         chemistry=chemistry,
         align_threads=align_threads,
         collect_features=(read_model == "integrated"),
+        main_dtw=(read_model != "integrated"),
     )
+
+    # Sanitize once — SAM permits unsafe characters (``/``, ``..``, ``\``)
+    # in contig names; we use the sanitized stem for every on-disk artifact.
+    safe_name = _sanitize_contig_filename(contig_name)
+
+    if read_model == "integrated":
+        # The single-molecule model replaces the DTW / HMM stages.  Raw files
+        # only: the run-level calibration (finalise_run) writes the final
+        # TSV / BAM slices once every contig is done.
+        from baleen.eventalign._integrated import write_raw_outputs
+
+        if keep_intermediate and intermediate_dir is not None:
+            intermediate_dir.mkdir(parents=True, exist_ok=True)
+            pkl_path = intermediate_dir / f"{safe_name}.pkl"
+            with pkl_path.open("wb") as fh:
+                pickle.dump(contig_result, fh)
+            logger.info("  Saved intermediate: %s", pkl_path)
+        sm_t0 = time.perf_counter()
+        raw_path, reads_path = write_raw_outputs(contig_result, per_contig_dir, safe_name)
+        logger.info(
+            "  [Contig %s] single-molecule model done (%s)",
+            contig_name, _fmt_elapsed(time.perf_counter() - sm_t0),
+        )
+        n_positions = len(contig_result.positions)
+        del contig_result
+        return ContigSummary(
+            contig_name=contig_name, n_sites=n_positions, n_positions=n_positions,
+            n_significant=0, tsv_path=raw_path, bam_path=None, reads_path=reads_path,
+        )
 
     # Stage 2: HMM smoothing
     hmm_t0 = time.perf_counter()
@@ -1226,10 +1267,6 @@ def _process_contig_streaming(
         contig_name, len(sites), _fmt_elapsed(agg_elapsed),
     )
 
-    # Sanitize once — SAM permits unsafe characters (``/``, ``..``, ``\``)
-    # in contig names; we use the sanitized stem for every on-disk artifact.
-    safe_name = _sanitize_contig_filename(contig_name)
-
     # Optionally save intermediate ContigResult
     if keep_intermediate and intermediate_dir is not None:
         intermediate_dir.mkdir(parents=True, exist_ok=True)
@@ -1240,27 +1277,6 @@ def _process_contig_streaming(
 
     # Stage 4: Streaming flush of per-contig outputs
     per_contig_dir.mkdir(parents=True, exist_ok=True)
-
-    if read_model == "integrated":
-        # Raw files only: the run-level calibration (finalise_run) writes the
-        # final TSV / BAM slices once every contig is done.
-        from baleen.eventalign._integrated import write_raw_outputs
-
-        sm_t0 = time.perf_counter()
-        raw_path, reads_path = write_raw_outputs(
-            contig_result, sites, per_contig_dir, safe_name,
-        )
-        logger.info(
-            "  [Contig %s] single-molecule model done (%s)",
-            contig_name, _fmt_elapsed(time.perf_counter() - sm_t0),
-        )
-        n_positions = len(cmr.position_stats)
-        n_sites = len(sites)
-        del cmr, sites, contig_result
-        return ContigSummary(
-            contig_name=contig_name, n_sites=n_sites, n_positions=n_positions,
-            n_significant=0, tsv_path=raw_path, bam_path=None, reads_path=reads_path,
-        )
 
     tsv_path = per_contig_dir / f"{safe_name}.tsv"
     tsv_tmp = tsv_path.with_suffix(tsv_path.suffix + ".tmp")
@@ -1668,10 +1684,11 @@ def run_pipeline_streaming(
         ``"dtw-hmm"`` (default): the DTW / kNN / HMM per-read probabilities
         and the Fisher site test.  ``"integrated"`` (RNA002 only): adds the
         single-molecule model (signal level + denoised DTW + base calling)
-        and the calibrated combined site test.  Read calls in the BAM
-        become P(site) x P(read | site) and every column of the site TSV
-        comes from this model (the Fisher test is kept as
-        ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; more columns are added; see
+        and the calibrated combined site test instead of the DTW / HMM
+        stages, which are not run (no raw-sample pairwise DTW; ``run_hmm``,
+        ``hmm_params`` and ``legacy_scoring`` have no effect).  Read calls
+        in the BAM are P(site) x P(read | site) and every column of the
+        site TSV comes from this model (more columns are added; see
         :mod:`baleen.eventalign._integrated`).  ``"auto"``: integrated for
         RNA002, dtw-hmm otherwise.
 
