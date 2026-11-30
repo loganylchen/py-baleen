@@ -27,6 +27,13 @@ RUN pip install --no-cache-dir . \
        fi \
     && chmod +x /usr/local/bin/baleen
 
+# krill: the default in-memory signal backend.  Installed from its own index
+# ONLY (PyPI's "krill" is an unrelated package with a higher version number),
+# CPU wheel, pinned; the build fails if it cannot construct an aligner.
+RUN pip install --no-cache-dir "krill==0.1.8" --no-deps \
+        --index-url https://loganylchen.github.io/krill-dist/simple/ \
+    && python3 -c "import krill; krill.Aligner(pore='rna002', use_gpu=False); print('OK: krill')"
+
 # --- Runtime stage ---
 FROM python:3.11-slim
 

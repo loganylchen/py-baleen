@@ -122,22 +122,30 @@ def read_ids_from_blow5(blow5_path: PathLike) -> set[str]:
 def compute_condition_intersection(
     *,
     bam: PathLike,
-    fastq: PathLike,
+    fastq: Optional[PathLike],
     blow5: PathLike,
     primary_only: bool = True,
     min_mapq: int = 0,
     label: str = "",
 ) -> set[str]:
-    """Compute ``reads(BAM) ∩ reads(FASTQ) ∩ reads(BLOW5)`` for one condition."""
-    bam_ids = read_ids_from_bam(bam, primary_only=primary_only, min_mapq=min_mapq)
-    fq_ids = read_ids_from_fastq(fastq)
-    blow5_ids = read_ids_from_blow5(blow5)
+    """Compute ``reads(BAM) ∩ reads(FASTQ) ∩ reads(BLOW5)`` for one condition.
 
-    inter = bam_ids & fq_ids & blow5_ids
+    With ``fastq=None`` (the krill backend takes sequences from the BAM)
+    the intersection is ``reads(BAM) ∩ reads(BLOW5)``.
+    """
+    bam_ids = read_ids_from_bam(bam, primary_only=primary_only, min_mapq=min_mapq)
+    blow5_ids = read_ids_from_blow5(blow5)
+    if fastq is None:
+        fq_ids = bam_ids
+        inter = bam_ids & blow5_ids
+    else:
+        fq_ids = read_ids_from_fastq(fastq)
+        inter = bam_ids & fq_ids & blow5_ids
     prefix = f"[{label}] " if label else ""
     logger.info(
-        "%sread-id intersection: bam=%d fastq=%d blow5=%d -> %d",
-        prefix, len(bam_ids), len(fq_ids), len(blow5_ids), len(inter),
+        "%sread-id intersection: bam=%d fastq=%s blow5=%d -> %d",
+        prefix, len(bam_ids), "n/a" if fastq is None else len(fq_ids),
+        len(blow5_ids), len(inter),
     )
     if not inter:
         # Point at the most likely culprit: a read-id source whose count is

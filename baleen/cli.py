@@ -60,12 +60,18 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
     # Required inputs
     req = parser.add_argument_group("required inputs")
     req.add_argument("--native-bam", required=True, help="Native BAM file")
-    req.add_argument("--native-fastq", required=True, help="Native FASTQ file")
     req.add_argument("--native-blow5", required=True, help="Native BLOW5 file")
     req.add_argument("--ivt-bam", required=True, help="IVT control BAM file")
-    req.add_argument("--ivt-fastq", required=True, help="IVT control FASTQ file")
     req.add_argument("--ivt-blow5", required=True, help="IVT control BLOW5 file")
     req.add_argument("--ref", required=True, help="Reference FASTA file")
+    req.add_argument(
+        "--native-fastq", default=None,
+        help="Native FASTQ file (needed only with --signal-backend f5c)",
+    )
+    req.add_argument(
+        "--ivt-fastq", default=None,
+        help="IVT control FASTQ file (needed only with --signal-backend f5c)",
+    )
 
     # Output
     out = parser.add_argument_group("output")
@@ -167,6 +173,24 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Per-read P(mod) threshold for counting a read as modified (default: 0.9)",
     )
 
+    # Signal alignment
+    sig = parser.add_argument_group("signal alignment")
+    sig.add_argument(
+        "--signal-backend", choices=["f5c", "krill"], default="f5c",
+        help="How raw signal is aligned to reference positions. 'f5c' "
+             "(default): f5c eventalign against the reference. 'krill': in "
+             "memory, each read against its own basecalls, projected through "
+             "the BAM alignment; needs no FASTQ and writes no temporary files.",
+    )
+    sig.add_argument(
+        "--chemistry", choices=["auto", "rna002", "rna004"], default="auto",
+        help="Direct-RNA chemistry (default: auto, from the BLOW5 sampling rate)",
+    )
+    sig.add_argument(
+        "--align-threads", type=int, default=None,
+        help="krill aligner threads per worker (default: available CPUs / --threads)",
+    )
+
     # f5c options
     f5c = parser.add_argument_group("f5c options")
     f5c.add_argument(
@@ -199,11 +223,11 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
     misc.add_argument(
         "--no-read-intersection", action="store_true", default=False,
         help=(
-            "Skip BAM ∩ FASTQ ∩ BLOW5 read-id intersection.  "
-            "By default the pipeline restricts every stage (contig stats, "
-            "min_depth filtering, subsampling) to reads present in all "
-            "three files per condition, avoiding f5c silently dropping "
-            "BAM reads whose UUIDs are absent from the BLOW5."
+            "Skip the read-id intersection.  By default the pipeline "
+            "restricts every stage (contig stats, min_depth filtering, "
+            "subsampling) to reads present in the BAM and the BLOW5 (and "
+            "the FASTQ, with --signal-backend f5c) per condition, so reads "
+            "without signal never count towards depth or the subsample."
         ),
     )
 
@@ -254,7 +278,20 @@ def _add_aggregate_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _validate_input_files(args: argparse.Namespace) -> None:
-    """Validate that all required input files exist."""
+    """Validate that all required input files exist.
+
+    FASTQs are required (and checked) only for the f5c backend; when given
+    with the krill backend they are still checked but otherwise unused.
+    """
+    backend = getattr(args, "signal_backend", "f5c")
+    if backend == "f5c":
+        for attr, arg_name in (("native_fastq", "--native-fastq"), ("ivt_fastq", "--ivt-fastq")):
+            if getattr(args, attr, None) is None:
+                raise SystemExit(f"error: {arg_name} is required with --signal-backend f5c")
+    elif args.kmer_model is not None or args.no_rna:
+        raise SystemExit(
+            "error: --kmer-model/--no-rna are f5c options; add --signal-backend f5c"
+        )
     files_to_check = [
         ("native_bam", "--native-bam"),
         ("native_fastq", "--native-fastq"),
@@ -265,7 +302,10 @@ def _validate_input_files(args: argparse.Namespace) -> None:
         ("ref", "--ref"),
     ]
     for attr, arg_name in files_to_check:
-        path = Path(getattr(args, attr))
+        value = getattr(args, attr, None)
+        if value is None:
+            continue
+        path = Path(value)
         if not path.exists():
             raise SystemExit(f"error: {arg_name} file not found: {path}")
 
@@ -314,8 +354,9 @@ def _cmd_run(args: argparse.Namespace) -> None:
     extra_f5c_args = []
     if '-t' not in extra_f5c_args:
         extra_f5c_args.extend(['-t', str(f5c_threads)])
-    logger.info("f5c threads: -t %d (pipeline workers: %d)",
-                f5c_threads, args.threads)
+    if args.signal_backend == "f5c":
+        logger.info("f5c threads: -t %d (pipeline workers: %d)",
+                    f5c_threads, args.threads)
 
     # Run streaming pipeline (DTW → HMM → aggregation fused per contig)
     output_paths, metadata = run_pipeline_streaming(
@@ -350,6 +391,9 @@ def _cmd_run(args: argparse.Namespace) -> None:
         write_bam=not args.no_read_bam,
         resume=args.resume,
         read_intersection=not args.no_read_intersection,
+        signal_backend=args.signal_backend,
+        chemistry=args.chemistry,
+        align_threads=args.align_threads,
     )
 
     tsv_path = output_paths["site_tsv"]

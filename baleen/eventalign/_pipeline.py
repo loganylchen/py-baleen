@@ -59,7 +59,7 @@ def _sanitize_contig_filename(name: str) -> str:
 # using different ``--min-depth``, modified BAMs, etc.
 
 _RESUME_PARAMS_FILENAME = ".run_params.json"
-_RESUME_FINGERPRINT_SCHEMA = 1
+_RESUME_FINGERPRINT_SCHEMA = 2
 
 
 def _file_fingerprint(path: Optional[PathLike]) -> Optional[dict]:
@@ -99,6 +99,9 @@ def _compute_resume_fingerprint(
     run_hmm: bool,
     target_contigs: Optional[list[str]],
     read_intersection: bool,
+    signal_backend: str = "f5c",
+    chemistry: Optional[str] = None,
+    backend_version: Optional[str] = None,
 ) -> dict:
     """Build a JSON-serializable dict capturing everything that would
     invalidate a partial run.
@@ -130,6 +133,9 @@ def _compute_resume_fingerprint(
                 sorted(target_contigs) if target_contigs else None
             ),
             "read_intersection": bool(read_intersection),
+            "signal_backend": str(signal_backend),
+            "chemistry": chemistry,
+            "backend_version": backend_version,
         },
     }
 
@@ -297,6 +303,9 @@ class PipelineMetadata:
     n_contigs_passed_filter: int
     n_contigs_skipped: int
     filter_results: list[_bam.ContigFilterResult]
+    signal_backend: str = "f5c"
+    backend_version: str = ""
+    chemistry: Optional[str] = None
 
 
 @dataclass
@@ -559,6 +568,39 @@ def _run_chunked_dtw(
     return matrices
 
 
+def _krill_contig_signals(
+    contig: str,
+    conditions: tuple[tuple[Path, Path, Optional[set[str]]], ...],
+    ref_fasta: Path,
+    *,
+    chemistry: str,
+    align_threads: int,
+    primary_only: bool,
+    min_mapq: int,
+    max_reads: Optional[int],
+) -> tuple[dict[int, _signal.PositionSignals], ...]:
+    """Per-position signals of one contig for each ``(bam, blow5, allowed_reads)``
+    condition, via the krill backend (same read selection as the f5c path)."""
+    import pysam
+
+    from baleen.eventalign._krill_backend import extract_contig_signals_krill
+
+    with pysam.FastaFile(str(ref_fasta)) as fasta:
+        ref_seq = fasta.fetch(contig)
+    out = []
+    for bam, blow5, allowed in conditions:
+        reads, _ = _bam.select_contig_reads(
+            bam, contig,
+            primary_only=primary_only, min_mapq=min_mapq,
+            max_reads=max_reads, allowed_reads=allowed, _validated=True,
+        )
+        out.append(extract_contig_signals_krill(
+            reads, contig, ref_seq, blow5,
+            chemistry=chemistry, num_thread=align_threads,
+        ))
+    return tuple(out)
+
+
 def _process_contig(
     contig: str,
     contig_idx: int,
@@ -590,8 +632,11 @@ def _process_contig(
     cuda_device: int = 0,
     allowed_native_reads_path: Optional[Path] = None,
     allowed_ivt_reads_path: Optional[Path] = None,
+    signal_backend: str = "f5c",
+    chemistry: Optional[str] = None,
+    align_threads: int = 1,
 ) -> tuple[str, ContigResult]:
-    """Process a single contig: BAM split → eventalign → signal extraction → DTW.
+    """Process a single contig: read selection → event alignment → signal extraction → DTW.
 
     This function is designed to be called in parallel by multiple worker processes.
 
@@ -621,6 +666,13 @@ def _process_contig(
     num_workers : int
         Number of parallel workers sharing the GPU.  Chunk memory limit
         is divided by this to prevent GPU OOM.
+    signal_backend : {"f5c", "krill"}
+        ``"f5c"`` writes per-contig BAMs and runs ``f5c eventalign``;
+        ``"krill"`` aligns in memory (no temporary files; FASTQ unused).
+    chemistry : {"rna002", "rna004"} or None
+        Pore model; required for the krill backend.
+    align_threads : int
+        Threads for the krill aligner.
     ... (other params match run_pipeline)
 
     Returns
@@ -645,62 +697,79 @@ def _process_contig(
     allowed_ivt = load_read_ids(allowed_ivt_reads_path)
 
     _max_reads = subsample_n if subsample else None
-    logger.info("    Splitting BAM → native contig BAM...")
-    native_contig_bam = _bam.split_bam_contig(
-        native_bam,
-        contig,
-        contig_tmp / "native",
-        primary_only=primary_only,
-        min_mapq=min_mapq,
-        max_reads=_max_reads,
-        allowed_reads=allowed_native,
-        _validated=True,
-    )
-    logger.info("    Splitting BAM → IVT contig BAM...")
-    ivt_contig_bam = _bam.split_bam_contig(
-        ivt_bam,
-        contig,
-        contig_tmp / "ivt",
-        primary_only=primary_only,
-        min_mapq=min_mapq,
-        max_reads=_max_reads,
-        allowed_reads=allowed_ivt,
-        _validated=True,
-    )
-
+    native_contig_bam: Optional[Path] = None
+    ivt_contig_bam: Optional[Path] = None
     native_tsv = contig_tmp / "native.eventalign.tsv"
     ivt_tsv = contig_tmp / "ivt.eventalign.tsv"
+    if signal_backend == "krill":
+        if chemistry is None:
+            raise ValueError("chemistry is required for the krill signal backend")
+        logger.info("    Aligning signals in memory (krill, %s)...", chemistry)
+        ea_t0 = time.perf_counter()
+        native_by_pos, ivt_by_pos = _krill_contig_signals(
+            contig,
+            ((native_bam, native_blow5, allowed_native), (ivt_bam, ivt_blow5, allowed_ivt)),
+            ref_fasta,
+            chemistry=chemistry,
+            align_threads=align_threads,
+            primary_only=primary_only,
+            min_mapq=min_mapq,
+            max_reads=_max_reads,
+        )
+        logger.info("    Alignment done (%s)", _fmt_elapsed(time.perf_counter() - ea_t0))
+    else:
+        logger.info("    Splitting BAM → native contig BAM...")
+        native_contig_bam = _bam.split_bam_contig(
+            native_bam,
+            contig,
+            contig_tmp / "native",
+            primary_only=primary_only,
+            min_mapq=min_mapq,
+            max_reads=_max_reads,
+            allowed_reads=allowed_native,
+            _validated=True,
+        )
+        logger.info("    Splitting BAM → IVT contig BAM...")
+        ivt_contig_bam = _bam.split_bam_contig(
+            ivt_bam,
+            contig,
+            contig_tmp / "ivt",
+            primary_only=primary_only,
+            min_mapq=min_mapq,
+            max_reads=_max_reads,
+            allowed_reads=allowed_ivt,
+            _validated=True,
+        )
 
-    logger.info("    Running f5c eventalign (native)...")
-    ea_t0 = time.perf_counter()
-    _ = _f5c.run_eventalign(
-        native_contig_bam,
-        ref_fasta,
-        native_fastq,
-        native_blow5,
-        native_tsv,
-        rna=rna,
-        kmer_model=kmer_model,
-        extra_args=extra_f5c_args,
-        min_mapq=min_mapq,
-    )
-    logger.info("    Running f5c eventalign (IVT)...")
-    _ = _f5c.run_eventalign(
-        ivt_contig_bam,
-        ref_fasta,
-        ivt_fastq,
-        ivt_blow5,
-        ivt_tsv,
-        rna=rna,
-        kmer_model=kmer_model,
-        extra_args=extra_f5c_args,
-        min_mapq=min_mapq,
-    )
-    logger.info("    Eventalign done (%s)", _fmt_elapsed(time.perf_counter() - ea_t0))
-
-    logger.info("    Parsing signals and finding common positions...")
-    native_by_pos = _signal.group_signals_by_position(native_tsv)
-    ivt_by_pos = _signal.group_signals_by_position(ivt_tsv)
+        logger.info("    Running f5c eventalign (native)...")
+        ea_t0 = time.perf_counter()
+        _ = _f5c.run_eventalign(
+            native_contig_bam,
+            ref_fasta,
+            native_fastq,
+            native_blow5,
+            native_tsv,
+            rna=rna,
+            kmer_model=kmer_model,
+            extra_args=extra_f5c_args,
+            min_mapq=min_mapq,
+        )
+        logger.info("    Running f5c eventalign (IVT)...")
+        _ = _f5c.run_eventalign(
+            ivt_contig_bam,
+            ref_fasta,
+            ivt_fastq,
+            ivt_blow5,
+            ivt_tsv,
+            rna=rna,
+            kmer_model=kmer_model,
+            extra_args=extra_f5c_args,
+            min_mapq=min_mapq,
+        )
+        logger.info("    Eventalign done (%s)", _fmt_elapsed(time.perf_counter() - ea_t0))
+        logger.info("    Parsing signals...")
+        native_by_pos = _signal.group_signals_by_position(native_tsv)
+        ivt_by_pos = _signal.group_signals_by_position(ivt_tsv)
     common_positions = _signal.get_common_positions(native_by_pos, ivt_by_pos)
     logger.info("    %d common positions found", len(common_positions))
 
@@ -804,16 +873,10 @@ def _process_contig(
     )
 
     if cleanup_temp:
-        files_to_remove = [
-            native_contig_bam,
-            Path(f"{native_contig_bam}.bai"),
-            native_contig_bam.with_suffix(".bai"),
-            ivt_contig_bam,
-            Path(f"{ivt_contig_bam}.bai"),
-            ivt_contig_bam.with_suffix(".bai"),
-            native_tsv,
-            ivt_tsv,
-        ]
+        files_to_remove = [native_tsv, ivt_tsv]
+        for contig_bam in (native_contig_bam, ivt_contig_bam):
+            if contig_bam is not None:
+                files_to_remove += [contig_bam, Path(f"{contig_bam}.bai"), contig_bam.with_suffix(".bai")]
         _cleanup_paths(files_to_remove)
         for subdir in [contig_tmp / "native", contig_tmp / "ivt", contig_tmp]:
             if subdir.exists():
@@ -862,6 +925,9 @@ def _process_contig_streaming(
     cuda_device: int = 0,
     allowed_native_reads_path: Optional[Path] = None,
     allowed_ivt_reads_path: Optional[Path] = None,
+    signal_backend: str = "f5c",
+    chemistry: Optional[str] = None,
+    align_threads: int = 1,
 ) -> ContigSummary:
     """Process a single contig end-to-end and flush its outputs to disk.
 
@@ -935,6 +1001,9 @@ def _process_contig_streaming(
         cuda_device=cuda_device,
         allowed_native_reads_path=allowed_native_reads_path,
         allowed_ivt_reads_path=allowed_ivt_reads_path,
+        signal_backend=signal_backend,
+        chemistry=chemistry,
+        align_threads=align_threads,
     )
 
     # Stage 2: HMM smoothing
@@ -1182,6 +1251,10 @@ def run_pipeline(
         if threads > 1:
             # Parallel processing with multiprocessing
             logger.info("  Using %d parallel workers (spawn context)", threads)
+            # Spawned workers inherit the environment: keep BLAS single-
+            # threaded so N workers do not each start one thread per core.
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                os.environ.setdefault(var, "1")
             ctx = mp.get_context('spawn')
             with ProcessPoolExecutor(max_workers=threads, mp_context=ctx) as executor:
                 futures = {
@@ -1295,10 +1368,10 @@ def run_pipeline(
 
 def run_pipeline_streaming(
     native_bam: PathLike,
-    native_fastq: PathLike,
+    native_fastq: Optional[PathLike],
     native_blow5: PathLike,
     ivt_bam: PathLike,
-    ivt_fastq: PathLike,
+    ivt_fastq: Optional[PathLike],
     ivt_blow5: PathLike,
     ref_fasta: PathLike,
     *,
@@ -1328,6 +1401,9 @@ def run_pipeline_streaming(
     write_bam: bool = True,
     resume: bool = False,
     read_intersection: bool = True,
+    signal_backend: str = "f5c",
+    chemistry: str = "auto",
+    align_threads: Optional[int] = None,
 ) -> tuple[dict[str, Any], PipelineMetadata]:
     """Memory-efficient streaming pipeline: DTW → HMM → aggregation per contig.
 
@@ -1359,6 +1435,17 @@ def run_pipeline_streaming(
         Whether to run HMM smoothing (V3).
     hmm_params
         Optional trained HMM parameters.
+    signal_backend
+        ``"f5c"`` (default): ``f5c eventalign`` against the reference (needs
+        FASTQs).  ``"krill"``: in-memory event alignment of each read's
+        signal to its own basecalls, projected to the reference through the
+        BAM; the FASTQ inputs are not needed and may be ``None``.
+    chemistry
+        ``"auto"`` (from the BLOW5 sampling rate), ``"rna002"`` or
+        ``"rna004"``.
+    align_threads
+        Threads per worker for the krill aligner.  Default: the CPUs
+        available to this process divided by ``threads``.
 
     Returns
     -------
@@ -1403,29 +1490,92 @@ def run_pipeline_streaming(
     if cuda_devices is not None:
         use_cuda = len(cuda_devices) > 0 if cuda_devices else False
 
+    if signal_backend not in ("krill", "f5c"):
+        raise ValueError(f"signal_backend must be 'krill' or 'f5c', got {signal_backend!r}")
+    if chemistry not in ("auto", "rna002", "rna004"):
+        raise ValueError(f"chemistry must be 'auto', 'rna002' or 'rna004', got {chemistry!r}")
+    if signal_backend == "krill":
+        if kmer_model is not None:
+            raise ValueError("kmer_model is an f5c option; use signal_backend='f5c' to set it")
+        if not rna:
+            raise ValueError("the krill backend supports direct RNA only (rna=False needs signal_backend='f5c')")
+    elif native_fastq is None or ivt_fastq is None:
+        raise ValueError("signal_backend='f5c' needs native_fastq and ivt_fastq")
+
+    if signal_backend == "krill" and (native_fastq is not None or ivt_fastq is not None):
+        # krill takes sequences from the BAM; a supplied FASTQ must not
+        # influence the read set (intersection) or the resume fingerprint.
+        logger.info("  FASTQ inputs are not used by the krill backend; ignoring them")
+        native_fastq = ivt_fastq = None
+
     native_bam = Path(native_bam)
-    native_fastq = Path(native_fastq)
+    native_fastq = Path(native_fastq) if native_fastq is not None else None
     native_blow5 = Path(native_blow5)
     ivt_bam = Path(ivt_bam)
-    ivt_fastq = Path(ivt_fastq)
+    ivt_fastq = Path(ivt_fastq) if ivt_fastq is not None else None
     ivt_blow5 = Path(ivt_blow5)
     ref_fasta = Path(ref_fasta)
 
-    # ---- Step 1: f5c version check ----
-    logger.info("[Step 1/5] Checking f5c availability...")
-    f5c_version = _f5c.check_f5c()
-    logger.info("[Step 1/5] f5c version %s OK", f5c_version)
+    if align_threads is None:
+        try:
+            n_cpu = len(os.sched_getaffinity(0))
+        except AttributeError:  # not available on every platform
+            n_cpu = os.cpu_count() or 1
+        align_threads = max(1, n_cpu // max(threads, 1))
+
+    # ---- Step 1: signal backend check ----
+    f5c_version = ""
+    if signal_backend == "f5c":
+        logger.info("[Step 1/5] Checking f5c availability...")
+        f5c_version = _f5c.check_f5c()
+        backend_version = f5c_version
+        logger.info("[Step 1/5] f5c version %s OK", f5c_version)
+    else:
+        from baleen.eventalign._krill_backend import check_krill
+
+        logger.info("[Step 1/5] Checking krill availability...")
+        backend_version = check_krill()
+        logger.info("[Step 1/5] krill version %s OK (align_threads=%d)", backend_version, align_threads)
 
     # ---- Step 2: Indexing ----
-    logger.info("[Step 2/5] Indexing FASTQ and BLOW5 files...")
     step_t0 = time.perf_counter()
-    _f5c.index_fastq_blow5(native_fastq, native_blow5)
-    _f5c.index_fastq_blow5(ivt_fastq, ivt_blow5)
-    _f5c.index_blow5(native_blow5)
-    _f5c.index_blow5(ivt_blow5)
+    if signal_backend == "f5c":
+        logger.info("[Step 2/5] Indexing FASTQ and BLOW5 files...")
+        _f5c.index_fastq_blow5(native_fastq, native_blow5)
+        _f5c.index_fastq_blow5(ivt_fastq, ivt_blow5)
+        _f5c.index_blow5(native_blow5)
+        _f5c.index_blow5(ivt_blow5)
+    else:
+        # Index once here (workers would otherwise race on the same files);
+        # read-only inputs are indexed through symlinks in a staging dir.
+        from baleen.eventalign._inputs import ensure_blow5_index, ensure_fasta_index
+
+        logger.info("[Step 2/5] Indexing BLOW5 and reference files...")
+        stage_dir = (
+            Path(output_dir) / ".baleen_index" if output_dir is not None
+            else Path(tempfile.gettempdir()) / "baleen-index"
+        )
+        native_blow5 = ensure_blow5_index(native_blow5, stage_dir)
+        ivt_blow5 = ensure_blow5_index(ivt_blow5, stage_dir)
+        ref_fasta = ensure_fasta_index(ref_fasta, stage_dir)
+    resolved_chemistry: Optional[str] = None
+    if not rna:
+        pass  # DNA (f5c only): no direct-RNA chemistry; f5c's own pore options apply
+    elif chemistry == "auto":
+        from baleen.eventalign._chemistry import detect_chemistry
+
+        resolved_chemistry = detect_chemistry([native_blow5, ivt_blow5])
+        logger.info("[Step 2/5] Detected chemistry: %s", resolved_chemistry)
+    else:
+        resolved_chemistry = chemistry
+    chemistry = resolved_chemistry
+    pore_given = any(a == "--pore" or a.startswith("--pore=") for a in (extra_f5c_args or []))
+    if signal_backend == "f5c" and chemistry == "rna004" and not pore_given:
+        # f5c's default pore model is r9 (RNA002 with --rna).
+        extra_f5c_args = list(extra_f5c_args or []) + ["--pore", "rna004"]
     logger.info("[Step 2/5] Indexing complete (%s)", _fmt_elapsed(time.perf_counter() - step_t0))
 
-    # ---- Step 2.5: Read-ID intersection (BAM ∩ FASTQ ∩ BLOW5) ----
+    # ---- Step 2.5: Read-ID intersection (BAM ∩ [FASTQ ∩] BLOW5) ----
     # f5c eventalign silently drops BAM reads whose UUIDs are not in
     # the BLOW5 signal file; computing the intersection up-front keeps
     # contig stats, ``min_depth`` filtering, and subsampling all in
@@ -1443,7 +1593,10 @@ def run_pipeline_streaming(
             write_read_ids,
         )
 
-        logger.info("[Step 2.5/5] Computing read-id intersection (BAM ∩ FASTQ ∩ BLOW5)...")
+        logger.info(
+            "[Step 2.5/5] Computing read-id intersection (BAM ∩ %sBLOW5)...",
+            "FASTQ ∩ " if signal_backend == "f5c" else "",
+        )
         step_t0 = time.perf_counter()
         allowed_native = compute_condition_intersection(
             bam=native_bam,
@@ -1525,6 +1678,9 @@ def run_pipeline_streaming(
         n_contigs_passed_filter=len(passed_contigs),
         n_contigs_skipped=len(filter_results) - len(passed_contigs),
         filter_results=filter_results,
+        signal_backend=signal_backend,
+        backend_version=backend_version,
+        chemistry=chemistry,
     )
 
     # Resolve output_dir (use a tempdir if not given, cleaned up on exit).
@@ -1577,6 +1733,9 @@ def run_pipeline_streaming(
         run_hmm=run_hmm,
         target_contigs=target_contigs,
         read_intersection=read_intersection,
+        signal_backend=signal_backend,
+        chemistry=chemistry,
+        backend_version=backend_version,
     )
     resumed_summaries: list[ContigSummary] = []
     if resume:
@@ -1695,12 +1854,19 @@ def run_pipeline_streaming(
             show_progress=(threads <= 1),
             allowed_native_reads_path=allowed_native_reads_path,
             allowed_ivt_reads_path=allowed_ivt_reads_path,
+            signal_backend=signal_backend,
+            chemistry=chemistry,
+            align_threads=align_threads,
         )
 
         if not passed_contigs:
             logger.info("  All contigs already on disk — no workers dispatched.")
         elif threads > 1:
             logger.info("  Using %d parallel workers (spawn context)", threads)
+            # Spawned workers inherit the environment: keep BLAS single-
+            # threaded so N workers do not each start one thread per core.
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                os.environ.setdefault(var, "1")
             ctx = mp.get_context('spawn')
             with ProcessPoolExecutor(max_workers=threads, mp_context=ctx) as executor:
                 futures = {
