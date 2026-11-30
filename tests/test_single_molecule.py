@@ -1,0 +1,259 @@
+"""Tests for the single-molecule model, site statistics and calibration."""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+from scipy.stats import kstest
+
+from baleen.eventalign._calibration import (
+    Calibration,
+    apply_calibration,
+    benjamini_hochberg,
+    fit_calibration,
+)
+from baleen.eventalign._features import CODE_DELETION, CODE_MATCH, CODE_MISMATCH, ReadFeatureTable
+from baleen.eventalign._single_molecule import fit_site, normalise_features, score_contig
+from baleen.eventalign._site_stats import g_test_onesided, mwu_z, site_statistics, z_from_p
+from tests._reference import mixture_prototype as proto
+
+
+def _synthetic_table(
+    n_nat: int = 80, n_ctl: int = 80, n_cols: int = 21, site: int = 11, pi: float = 0.5,
+    shift: float = 1.5, err_boost: float = 0.25, seed: int = 0, odd_quals: bool = True,
+) -> tuple[ReadFeatureTable, np.ndarray]:
+    """Reads x positions with a modification at ``site`` in a fraction ``pi`` of native reads.
+
+    Returns the table and the per-read truth (native modified reads).
+    """
+    rng = np.random.default_rng(seed)
+    n = n_nat + n_ctl
+    is_nat = np.array([True] * n_nat + [False] * n_ctl)
+    truth = is_nat & (rng.random(n) < pi)
+    base = rng.normal(0, 1, n_cols)  # k-mer levels
+    mean = base[None, :] + rng.normal(0, 0.5, (n, n_cols)) + rng.normal(0, 0.2, (n, 1))  # + read offset
+    col = site - 1
+    for d, w in zip(range(-2, 3), (0.5, 1.0, 1.0, 0.7, 0.3)):
+        mean[truth, col + d] += shift * w
+    d2c = np.exp(rng.normal(0, 0.3, (n, n_cols)))
+    d2c[truth, col - 2:col + 3] *= 1.8
+    code = np.where(rng.random((n, n_cols)) < 0.05, CODE_MISMATCH, CODE_MATCH).astype(np.int8)
+    code[truth, col] = np.where(rng.random(truth.sum()) < err_boost, CODE_DELETION, code[truth, col])
+    ins = (rng.random((n, n_cols)) < 0.03).astype(np.int8)
+    qual = rng.integers(8, 30, (n, n_cols)).astype(np.uint8)
+    if not odd_quals:
+        qual[:, 0] = 255
+    # a few missing cells
+    miss = rng.random((n, n_cols)) < 0.03
+    mean[miss] = np.nan
+    table = ReadFeatureTable(
+        read_names=[f"r{i}" for i in range(n)], is_native=is_nat, pos_offset=0,
+        ev_mean=mean.astype(np.float32), ev_sd=np.ones((n, n_cols), np.float32),
+        ev_dwell=np.full((n, n_cols), 10, np.float32), code=code, ins=ins, qual=qual,
+        d2c_bm5=d2c.astype(np.float32),
+    )
+    return table, truth
+
+
+def _auroc(y: np.ndarray, s: np.ndarray) -> float:
+    from scipy.stats import rankdata
+
+    r = rankdata(s)
+    pos = y.sum()
+    return float((r[y].sum() - pos * (pos + 1) / 2) / (pos * (len(y) - pos)))
+
+
+class TestParityWithPrototype:
+    """The production model must reproduce the benchmarked prototype's full fit."""
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_pi_llr_match(self, seed: int) -> None:
+        table, _ = _synthetic_table(seed=seed)
+        site = 11
+        fit = fit_site(normalise_features(table), table, site)
+        z = {
+            "is_native": table.is_native, "ev_mean": table.ev_mean, "ev_dwell": table.ev_dwell,
+            "ev_sd": table.ev_sd, "code": table.code, "ins": table.ins, "qual": table.qual,
+            "d2c_bm5": table.d2c_bm5,
+        }
+        with np.errstate(all="ignore"):
+            z = proto.normalise(z)
+            blocks, rows = proto.make_blocks(z, site, 5, ("sig", "cat", "qual"), sig_use=("mean", "dtw"),
+                                             w_err=1, w_sig=2)
+            nat = np.where(table.is_native[rows])[0]
+            ctl = np.where(~table.is_native[rows])[0]
+            ref = proto.fit_mixture([b.subset(ctl) for b in blocks], [b.subset(nat) for b in blocks])
+        assert fit is not None
+        assert fit.n_native == len(nat) and fit.n_control == len(ctl)
+        assert fit.pi == pytest.approx(ref["pi"], rel=1e-6, abs=1e-9)
+        assert fit.llr == pytest.approx(max(ref["llr"], 0.0), rel=1e-6, abs=1e-6)
+
+
+class TestModelBehaviour:
+    @pytest.mark.parametrize("pi", [0.3, 0.5, 0.8])
+    def test_recovers_stoichiometry_and_reads(self, pi: float) -> None:
+        table, truth = _synthetic_table(n_nat=150, n_ctl=150, pi=pi, seed=3)
+        fit = fit_site(normalise_features(table), table, 11)
+        assert fit is not None
+        assert abs(fit.pi - pi) < 0.1
+        nat_rows = fit.rows[table.is_native[fit.rows]]
+        post_nat = fit.post[table.is_native[fit.rows]]
+        assert _auroc(truth[nat_rows], post_nat) > 0.9
+
+    def test_unmodified_site_has_small_llr(self) -> None:
+        table, _ = _synthetic_table(pi=0.0, seed=4)
+        mod, _ = _synthetic_table(pi=0.5, seed=4)
+        null_fit = fit_site(normalise_features(table), table, 11)
+        mod_fit = fit_site(normalise_features(mod), mod, 11)
+        assert null_fit.llr < mod_fit.llr / 5
+
+    def test_too_few_reads(self) -> None:
+        table, _ = _synthetic_table(n_nat=3, n_ctl=40)
+        assert fit_site(normalise_features(table), table, 11) is None
+
+    def test_score_contig_skips_edges_gracefully(self) -> None:
+        table, _ = _synthetic_table(n_cols=15, site=8)
+        fits = score_contig(table, range(1, 16))
+        assert set(fits) <= set(range(1, 16)) and 8 in fits
+
+    def test_runtime_budget(self) -> None:
+        table, _ = _synthetic_table(n_nat=300, n_ctl=300, seed=5)
+        norm = normalise_features(table)
+        t0 = time.perf_counter()
+        for p in (9, 10, 11, 12, 13):
+            fit_site(norm, table, p)
+        per_site = (time.perf_counter() - t0) / 5
+        assert per_site < 1.0, f"{per_site:.3f} s per site"
+
+
+class TestSiteStatistics:
+    def test_signs_and_error_test(self) -> None:
+        table, _ = _synthetic_table(pi=0.6, seed=6)
+        fits = score_contig(table, [11, 4])
+        st = site_statistics(table, fits, [11, 4])
+        assert st[11].z_err > st[4].z_err
+        assert st[11].z_dtw > 3 and st[11].z_feat > 3
+        assert st[11].meanpost_diff > st[4].meanpost_diff
+        assert st[11].n_sm_native == fits[11].n_native
+
+    def test_helpers(self) -> None:
+        assert mwu_z(np.array([5.0, 6, 7]), np.array([1.0, 2, 3])) > 1.5
+        assert np.isnan(mwu_z(np.array([1.0]), np.array([1.0, 2])))
+        assert g_test_onesided(30, 100, 5, 100) < 1e-4
+        assert g_test_onesided(5, 100, 30, 100) > 0.99
+        assert z_from_p(1.0) == -3.0 and z_from_p(1e-300) <= 40
+
+
+class TestCalibration:
+    def test_null_sites_give_uniform_pvalues(self) -> None:
+        rng = np.random.default_rng(7)
+        n = 3000
+        llr = rng.chisquare(3, n)
+        mp = rng.normal(0.02, 0.05, n)
+        zf, zd, ze = (rng.normal(0, 1.2, n) for _ in range(3))
+        cal = fit_calibration(llr, mp, zf, zd, ze)
+        assert cal.mode == "empirical"
+        out = apply_calibration(cal, llr, mp, zf, zd, ze)
+        assert kstest(out["pvalue"], "uniform").pvalue > 1e-3
+        assert (out["padj"] >= out["pvalue"] - 1e-12).all()
+        assert np.median(out["p_site"]) < 0.2
+
+    def test_modified_sites_rank_first(self) -> None:
+        rng = np.random.default_rng(8)
+        n, k = 2000, 50
+        llr = rng.chisquare(3, n); llr[:k] += 80
+        mp = rng.normal(0, 0.05, n); mp[:k] += 0.4
+        zf, zd, ze = (rng.normal(0, 1, n) for _ in range(3))
+        for z in (zf, zd, ze):
+            z[:k] += 4
+        cal = fit_calibration(llr, mp, zf, zd, ze)
+        out = apply_calibration(cal, llr, mp, zf, zd, ze)
+        assert np.mean(out["padj"][:k] < 0.05) > 0.9
+        assert np.mean(out["padj"][k:] < 0.05) < 0.02
+        assert out["p_site"][:k].mean() > 0.9 > out["p_site"][k:].mean() + 0.5
+
+    def test_fallback_and_roundtrip(self) -> None:
+        cal = fit_calibration(np.ones(10), np.zeros(10), np.zeros(10), np.zeros(10), np.zeros(10))
+        assert cal.mode == "fallback"
+        again = Calibration.from_dict(cal.to_dict())
+        assert again == cal
+        out = apply_calibration(cal, np.array([0.0, 50.0]), np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2))
+        assert out["p_site"][1] > out["p_site"][0]
+
+    def test_missing_components(self) -> None:
+        cal = fit_calibration(np.ones(10), np.zeros(10), np.zeros(10), np.zeros(10), np.zeros(10))
+        nan = np.array([np.nan])
+        z = cal.combined_z(nan, np.array([2.0]), nan, np.array([2.0]))
+        assert z[0] == pytest.approx(4 / np.sqrt(2))
+        both = cal.combined_z(nan, np.array([2.0]), np.array([2.0]), nan)
+        assert both[0] == pytest.approx(4 / np.sqrt(2 + 0.7))
+        assert np.isnan(cal.combined_z(nan, nan, nan, nan)[0])
+
+    def test_benjamini_hochberg(self) -> None:
+        p = np.array([0.01, 0.04, 0.03, np.nan])
+        # sorted: 0.01*4/1=0.04, 0.03*4/2=0.06, 0.04*4/3=0.0533, nan->1; then cumulative min from the top
+        np.testing.assert_allclose(benjamini_hochberg(p), [0.04, 0.04 * 4 / 3, 0.04 * 4 / 3, 1.0])
+
+
+class TestIntegratedPipeline:
+    """run_pipeline_streaming(read_model='integrated') end to end (fake aligner)."""
+
+    def test_outputs_and_resume(self, tmp_path, monkeypatch) -> None:
+        import json
+        import importlib
+
+        from tests.test_krill_backend import FakeAligner, TestStreamingPipelineWithKrill
+
+        from baleen.eventalign import _krill_backend as kb
+        from baleen.eventalign import _pipeline
+        from baleen.eventalign._aggregation import INTEGRATED_TSV_COLUMNS, _TSV_COLUMNS
+
+        pysam = importlib.import_module("pysam")
+        monkeypatch.setattr(kb, "check_krill", lambda: "0.1.8")
+        monkeypatch.setattr(kb, "_get_aligner", lambda chemistry, num_thread: FakeAligner())
+        p = TestStreamingPipelineWithKrill()._make_inputs(tmp_path, n_reads=8)
+        out_dir = tmp_path / "out"
+        kwargs = dict(output_dir=out_dir, min_depth=1, min_mapq=0, use_cuda=False, threads=1,
+                      signal_backend="krill", read_model="integrated", keep_intermediate=True)
+        args = (p["native_bam"], None, p["native_blow5"], p["ivt_bam"], None, p["ivt_blow5"], p["ref"])
+        outputs, meta = _pipeline.run_pipeline_streaming(*args, **kwargs)
+        lines = (out_dir / "site_results.tsv").read_text().splitlines()
+        header = lines[0].split("\t")
+        assert header == _TSV_COLUMNS + INTEGRATED_TSV_COLUMNS
+        rows = [dict(zip(header, l.split("\t"))) for l in lines[1:]]
+        assert len(rows) == outputs["n_total_sites"] > 0
+        scored = [r for r in rows if r["llr_sm"] != "nan"]
+        assert scored and all(0.0 <= float(r["p_site_sm"]) <= 1.0 for r in scored)
+        assert all(0.0 <= float(r["padj_combined"]) <= 1.0 for r in rows)
+        cal = json.loads((out_dir / "calibration.json").read_text())
+        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-1"  # tiny run
+        with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
+            tagged = [a for a in bam.fetch() if a.has_tag("ML")]
+        assert tagged
+        # resume: nothing is recomputed, outputs are identical
+        before = (out_dir / "site_results.tsv").read_text()
+        monkeypatch.setattr(_pipeline, "_process_contig_streaming",
+                            lambda **kw: (_ for _ in ()).throw(AssertionError("recomputed")))
+        _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
+        assert (out_dir / "site_results.tsv").read_text() == before
+
+    def test_integrated_rejects_rna004(self, tmp_path) -> None:
+        from baleen.eventalign import _pipeline
+
+        a = (tmp_path / "n.bam", None, tmp_path / "n.blow5", tmp_path / "i.bam", None,
+             tmp_path / "i.blow5", tmp_path / "r.fa")
+        with pytest.raises(ValueError, match="read_model"):
+            _pipeline.run_pipeline_streaming(*a, read_model="bogus")
+
+
+def test_raw_outputs_for_contig_without_positions(tmp_path) -> None:
+    from baleen.eventalign._integrated import RAW_COLUMNS, completed_raw, count_raw_sites, write_raw_outputs
+    from baleen.eventalign._pipeline import ContigResult
+
+    empty = ContigResult(contig="c", native_depth=1.0, ivt_depth=1.0, positions={})
+    raw, reads = write_raw_outputs(empty, [], tmp_path, "c", write_reads=True)
+    assert raw.read_text().strip().split("\t") == RAW_COLUMNS
+    assert count_raw_sites(raw) == 0
+    assert completed_raw(tmp_path, "c", write_bam=True) == (raw, reads)

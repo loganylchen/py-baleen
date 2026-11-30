@@ -1,0 +1,283 @@
+"""Integrated read model: worker-side scoring and run-level finalisation.
+
+With ``read_model="integrated"`` each contig worker, after the usual DTW /
+kNN / HMM stages (whose legacy site columns are kept), fits the
+single-molecule model at every position and computes the all-read
+statistics.  Because the site gate and the p-value calibration need all
+sites of the run, the worker writes *raw* per-contig files:
+
+- ``<safe>.raw.tsv``: legacy site columns + raw integrated statistics
+  (with a header; its presence marks the contig complete for resume);
+- ``<safe>.reads.npz``: per-read posteriors (written first, only when a
+  read BAM is requested).
+
+After all workers finish, :func:`finalise_run` fits one
+:class:`~baleen.eventalign._calibration.Calibration`, writes
+``calibration.json``, then each contig's final TSV slice (legacy columns +
+:data:`~baleen.eventalign._aggregation.INTEGRATED_TSV_COLUMNS`) and BAM
+slice (ML = P(site modified) x P(read modified | site modified)).
+
+Public API
+----------
+- ``MODEL_VERSION``
+- ``write_raw_outputs(...)``
+- ``finalise_run(...)``
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import os
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional, Sequence
+
+import numpy as np
+
+from baleen.eventalign._aggregation import (
+    INTEGRATED_TSV_COLUMNS,
+    _TSV_COLUMNS,
+    write_site_tsv_rows,
+)
+from baleen.eventalign._calibration import apply_calibration, fit_calibration
+from baleen.eventalign._single_molecule import score_contig
+from baleen.eventalign._site_stats import site_statistics
+
+if TYPE_CHECKING:
+    from baleen.eventalign._aggregation import SiteResult
+    from baleen.eventalign._pipeline import ContigResult
+
+logger = logging.getLogger(__name__)
+
+MODEL_VERSION = "sm-1"
+RAW_EXTRA_COLUMNS = [
+    "llr_sm", "pi_sm", "meanpost_diff", "z_feat", "z_dtw", "z_err", "n_sm_native", "n_sm_ivt",
+]
+RAW_COLUMNS = _TSV_COLUMNS + RAW_EXTRA_COLUMNS
+FINAL_COLUMNS = _TSV_COLUMNS + INTEGRATED_TSV_COLUMNS
+RAW_SUFFIX = ".raw.tsv"
+READS_SUFFIX = ".reads.npz"
+CALIBRATION_FILENAME = "calibration.json"
+
+
+def _fmt(v: float, spec: str) -> str:
+    return "nan" if not np.isfinite(v) else format(v, spec)
+
+
+def write_raw_outputs(
+    contig_result: "ContigResult",
+    sites: "list[SiteResult]",
+    per_contig_dir: Path,
+    safe_name: str,
+    *,
+    write_reads: bool,
+) -> tuple[Path, Optional[Path]]:
+    """Score one contig with the integrated model and write its raw files.
+
+    Returns the raw TSV path and the per-read file path (or ``None``).
+    """
+    table = contig_result.features
+    positions = sorted(contig_result.positions)
+    if table is None and positions:
+        raise ValueError("integrated read model needs ContigResult.features (collect_features=True)")
+    if table is None:  # no usable signal positions: an empty (but complete) contig
+        fits, stats = {}, {}
+    else:
+        fits = score_contig(table, positions)
+        stats = site_statistics(table, fits, positions)
+
+    per_contig_dir.mkdir(parents=True, exist_ok=True)
+    reads_path: Optional[Path] = None
+    if write_reads:
+        reads_path = per_contig_dir / f"{safe_name}{READS_SUFFIX}"
+        rows, pos, post = [], [], []
+        for p, fit in fits.items():
+            rows.append(fit.rows.astype(np.int32))
+            pos.append(np.full(len(fit.rows), p, dtype=np.int32))
+            post.append(fit.post.astype(np.float32))
+        tmp = reads_path.with_name(reads_path.name + ".tmp.npz")
+        np.savez_compressed(
+            tmp,
+            read_names=np.array(table.read_names if table is not None else [], dtype=object),
+            is_native=table.is_native if table is not None else np.zeros(0, dtype=bool),
+            row=np.concatenate(rows) if rows else np.zeros(0, np.int32),
+            pos=np.concatenate(pos) if pos else np.zeros(0, np.int32),
+            post=np.concatenate(post) if post else np.zeros(0, np.float32),
+        )
+        os.replace(tmp, reads_path)
+
+    raw_path = per_contig_dir / f"{safe_name}{RAW_SUFFIX}"
+    tmp = raw_path.with_suffix(raw_path.suffix + ".tmp")
+    with tmp.open("w", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t")
+        writer.writerow(RAW_COLUMNS)
+        for site in sites:
+            legacy = _legacy_row(site)
+            st = stats.get(site.position)
+            extra = ["nan"] * 6 + ["0", "0"] if st is None else [
+                _fmt(st.llr_sm, ".6g"), _fmt(st.pi_sm, ".6f"), _fmt(st.meanpost_diff, ".6f"),
+                _fmt(st.z_feat, ".6f"), _fmt(st.z_dtw, ".6f"), _fmt(st.z_err, ".6f"),
+                str(st.n_sm_native), str(st.n_sm_ivt),
+            ]
+            writer.writerow(legacy + extra)
+    os.replace(tmp, raw_path)
+    return raw_path, reads_path
+
+
+def _legacy_row(site: "SiteResult") -> list[str]:
+    import io
+
+    buf = io.StringIO()
+    write_site_tsv_rows(buf, [site])
+    return buf.getvalue().rstrip("\r\n").split("\t")
+
+
+def _read_raw(path: Path) -> tuple[list[list[str]], dict[str, np.ndarray]]:
+    with path.open(newline="") as fh:
+        reader = csv.reader(fh, delimiter="\t")
+        header = next(reader)
+        if header != RAW_COLUMNS:
+            raise ValueError(f"Unexpected columns in {path}; delete it to recompute")
+        rows = [r for r in reader if r]
+    n_legacy = len(_TSV_COLUMNS)
+    cols = {}
+    for j, name in enumerate(RAW_EXTRA_COLUMNS):
+        cols[name] = np.array([float(r[n_legacy + j]) for r in rows], dtype=np.float64)
+    cols["position"] = np.array([int(r[1]) for r in rows], dtype=np.int64)
+    return [r[:n_legacy] for r in rows], cols
+
+
+def finalise_run(
+    raw_paths: Sequence[tuple[str, Path, Optional[Path]]],
+    output_dir: Path,
+    *,
+    write_bam: bool,
+    native_bam: Path,
+    ivt_bam: Path,
+    bam_header_dict: Optional[dict],
+    threads: int = 1,
+) -> tuple[list[tuple[str, Path, Optional[Path]]], int, int]:
+    """Calibrate across all contigs and write the final per-contig slices.
+
+    Parameters
+    ----------
+    raw_paths
+        ``(contig, raw_tsv, reads_npz_or_None)`` for every completed contig.
+    output_dir
+        Run output directory (``calibration.json`` is written here; slices
+        go next to the raw files).
+
+    Returns
+    -------
+    tuple
+        ``([(contig, final_tsv, final_bam_or_None), ...], n_sites, n_significant)``.
+    """
+    loaded = []
+    for contig, raw, reads in sorted(raw_paths, key=lambda t: t[0]):
+        legacy, cols = _read_raw(raw)
+        loaded.append((contig, raw, reads, legacy, cols))
+
+    def cat(name: str) -> np.ndarray:
+        parts = [c[name] for *_rest, c in loaded]
+        return np.concatenate(parts) if parts else np.zeros(0)
+
+    llr, mp_, zf, zd, ze = (cat(n) for n in ("llr_sm", "meanpost_diff", "z_feat", "z_dtw", "z_err"))
+    cal = fit_calibration(llr, mp_, zf, zd, ze)
+    out = apply_calibration(cal, llr, mp_, zf, zd, ze)
+    with (Path(output_dir) / CALIBRATION_FILENAME).open("w") as fh:
+        json.dump({"model_version": MODEL_VERSION, **cal.to_dict()}, fh, indent=1)
+    logger.info(
+        "Integrated model calibration: %s over %d scored sites (gate null %.3f±%.3f, combined null %.3f±%.3f)",
+        cal.mode, cal.n_sites, *cal.gate_null, *cal.combined_null,
+    )
+    c_mp, s_mp = cal.meanpost_center
+
+    results: list[tuple[str, Path, Optional[Path]]] = []
+    bam_jobs = []
+    offset = 0
+    n_sig = 0
+    for contig, raw, reads, legacy, cols in loaded:
+        n = len(legacy)
+        sl = slice(offset, offset + n)
+        offset += n
+        p_site = out["p_site"][sl]
+        final = raw.with_name(raw.name[: -len(RAW_SUFFIX)] + ".tsv")
+        tmp = final.with_suffix(final.suffix + ".tmp")
+        with tmp.open("w", newline="") as fh:
+            writer = csv.writer(fh, delimiter="\t")
+            for i in range(n):
+                writer.writerow(legacy[i] + [
+                    _fmt(cols["pi_sm"][i], ".6f"),
+                    _fmt(cols["llr_sm"][i], ".6g"),
+                    _fmt(p_site[i], ".6f"),
+                    _fmt((cols["meanpost_diff"][i] - c_mp) / s_mp, ".6f"),
+                    _fmt(cols["z_feat"][i], ".6f"),
+                    _fmt(cols["z_dtw"][i], ".6f"),
+                    _fmt(cols["z_err"][i], ".6f"),
+                    _fmt(out["z_combined"][sl][i], ".6f"),
+                    f"{out['pvalue'][sl][i]:.6e}",
+                    f"{out['padj'][sl][i]:.6e}",
+                    str(int(cols["n_sm_native"][i])),
+                    str(int(cols["n_sm_ivt"][i])),
+                ])
+        os.replace(tmp, final)
+        n_sig += int((out["padj"][sl] < 0.05).sum())
+        bam_path: Optional[Path] = None
+        if write_bam and reads is not None and bam_header_dict is not None:
+            bam_path = raw.with_name(raw.name[: -len(RAW_SUFFIX)] + ".bam")
+            p_by_pos = {int(p): float(v) for p, v in zip(cols["position"], p_site)}
+            bam_jobs.append((contig, reads, p_by_pos, native_bam, ivt_bam, bam_header_dict, bam_path))
+        results.append((contig, final, bam_path))
+
+    if bam_jobs:
+        if threads > 1 and len(bam_jobs) > 1:
+            with ProcessPoolExecutor(max_workers=threads, mp_context=mp.get_context("spawn")) as ex:
+                list(ex.map(_write_contig_bam, *zip(*bam_jobs)))
+        else:
+            for job in bam_jobs:
+                _write_contig_bam(*job)
+    return results, offset, n_sig
+
+
+def _write_contig_bam(
+    contig: str,
+    reads_npz: Path,
+    p_site_by_pos: dict[int, float],
+    native_bam: Path,
+    ivt_bam: Path,
+    header_dict: dict,
+    out_path: Path,
+) -> Path:
+    import pysam
+
+    from baleen.eventalign._read_bam import flush_read_calls_to_bam
+
+    data = np.load(reads_npz, allow_pickle=True)
+    names = data["read_names"]
+    is_native = data["is_native"]
+    read_positions: dict[str, list[tuple[str, int, float, bool]]] = defaultdict(list)
+    for row, pos, post in zip(data["row"], data["pos"], data["post"]):
+        gate = p_site_by_pos.get(int(pos))
+        if gate is None or not np.isfinite(post):
+            continue
+        read_positions[str(names[row])].append((contig, int(pos), float(gate * post), bool(is_native[row])))
+    header = pysam.AlignmentHeader.from_dict(header_dict)
+    return flush_read_calls_to_bam(contig, read_positions, native_bam, ivt_bam, header, out_path)
+
+
+def completed_raw(per_contig_dir: Path, safe_name: str, write_bam: bool) -> Optional[tuple[Path, Optional[Path]]]:
+    """Raw files of a finished contig, or ``None`` if it must be (re)computed."""
+    raw = per_contig_dir / f"{safe_name}{RAW_SUFFIX}"
+    reads = per_contig_dir / f"{safe_name}{READS_SUFFIX}"
+    if not raw.exists() or (write_bam and not reads.exists()):
+        return None
+    return raw, (reads if write_bam else None)
+
+
+def count_raw_sites(raw: Path) -> int:
+    with raw.open() as fh:
+        return max(sum(1 for line in fh if line.strip()) - 1, 0)

@@ -172,6 +172,14 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         "--mod-threshold", type=float, default=0.9,
         help="Per-read P(mod) threshold for counting a read as modified (default: 0.9)",
     )
+    pipe.add_argument(
+        "--read-model", choices=["dtw-hmm", "integrated", "auto"], default="dtw-hmm",
+        help="Per-read model. 'dtw-hmm' (default): DTW/kNN/HMM probabilities and the "
+             "Fisher site test. 'integrated' (RNA002 only): single-molecule model on "
+             "signal level + denoised DTW + base calling, with a calibrated combined "
+             "site test (extra columns in site_results.tsv). 'auto': integrated for "
+             "RNA002, dtw-hmm otherwise.",
+    )
 
     # Signal alignment
     sig = parser.add_argument_group("signal alignment")
@@ -394,6 +402,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         signal_backend=args.signal_backend,
         chemistry=args.chemistry,
         align_threads=args.align_threads,
+        read_model=args.read_model,
     )
 
     tsv_path = output_paths["site_tsv"]

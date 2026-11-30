@@ -31,7 +31,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, Optional
 
 import numpy as np
 from numpy.typing import NDArray
@@ -295,10 +295,28 @@ _TSV_COLUMNS = [
 ]
 
 
-def write_site_tsv_header(file: IO[str]) -> None:
-    """Write the TSV column header (single row) to *file*."""
+# Extra columns written by the integrated read model (after the legacy
+# columns); see baleen.eventalign._integrated.
+INTEGRATED_TSV_COLUMNS = [
+    "stoichiometry_sm",
+    "llr_sm",
+    "p_site_sm",
+    "z_meanpost",
+    "z_feat",
+    "z_dtw",
+    "z_err",
+    "z_combined",
+    "pvalue_combined",
+    "padj_combined",
+    "n_sm_native",
+    "n_sm_ivt",
+]
+
+
+def write_site_tsv_header(file: IO[str], columns: Optional[list[str]] = None) -> None:
+    """Write the TSV column header (single row) to *file* (default: legacy columns)."""
     writer = csv.writer(file, delimiter="\t")
-    writer.writerow(_TSV_COLUMNS)
+    writer.writerow(_TSV_COLUMNS if columns is None else columns)
 
 
 def write_site_tsv_rows(file: IO[str], sites: list[SiteResult]) -> None:
@@ -354,6 +372,7 @@ def write_site_tsv(
 def merge_contig_tsvs(
     per_contig_tsvs: list[Path],
     output_path: str | Path,
+    columns: Optional[list[str]] = None,
 ) -> Path:
     """Concat per-contig TSV slices (rows-only) into one TSV with a header.
 
@@ -367,6 +386,8 @@ def merge_contig_tsvs(
         only (no header) — produced via :func:`write_site_tsv_rows`.
     output_path
         Final TSV path.
+    columns
+        Header columns (default: the legacy ``_TSV_COLUMNS``).
 
     Returns
     -------
@@ -379,7 +400,7 @@ def merge_contig_tsvs(
     success = False
     try:
         with tmp.open("w", newline="") as fout:
-            write_site_tsv_header(fout)
+            write_site_tsv_header(fout, columns)
             for p in per_contig_tsvs:
                 src = Path(p)
                 if not src.exists():
