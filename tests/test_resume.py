@@ -73,7 +73,7 @@ class TestComputeFingerprint:
         # Must be json-serializable.
         s = json.dumps(fp, sort_keys=True)
         assert json.loads(s) == fp
-        assert fp["schema_version"] == 1
+        assert fp["schema_version"] == 2
         assert set(fp["inputs"]) == {
             "native_bam", "native_fastq", "native_blow5",
             "ivt_bam", "ivt_fastq", "ivt_blow5", "ref_fasta",

@@ -54,6 +54,9 @@ def sample_args_run():
         mod_threshold=0.9,
         resume=False,
         no_read_intersection=False,
+        signal_backend="krill",
+        chemistry="auto",
+        align_threads=None,
     )
     return args
 
@@ -94,6 +97,26 @@ class TestValidateInputFiles:
             _validate_input_files(sample_args_run)
         assert "file not found" in str(exc_info.value)
 
+    def test_krill_does_not_need_fastq(self, sample_args_run, tmp_path):
+        sample_args_run.native_fastq = None
+        sample_args_run.ivt_fastq = None
+        for attr in ["native_bam", "native_blow5", "ivt_bam", "ivt_blow5", "ref"]:
+            path = tmp_path / getattr(sample_args_run, attr)
+            path.touch()
+            setattr(sample_args_run, attr, str(path))
+        _validate_input_files(sample_args_run)  # no error
+
+    def test_f5c_requires_fastq(self, sample_args_run):
+        sample_args_run.signal_backend = "f5c"
+        sample_args_run.native_fastq = None
+        with pytest.raises(SystemExit, match="--native-fastq is required"):
+            _validate_input_files(sample_args_run)
+
+    def test_krill_rejects_f5c_options(self, sample_args_run):
+        sample_args_run.kmer_model = "r9.4_70bps.u_to_t_rna.5mer.template.model"
+        with pytest.raises(SystemExit, match="f5c options"):
+            _validate_input_files(sample_args_run)
+
     def test_missing_ivt_blow5(self, sample_args_run):
         """Test validation fails when ivt_blow5 is missing."""
         # Create some files but not ivt_blow5
@@ -108,6 +131,17 @@ class TestValidateInputFiles:
 
 class TestAddRunArgs:
     """Tests for _add_run_args function."""
+
+    def test_fastq_optional(self):
+        parser = argparse.ArgumentParser()
+        _add_run_args(parser)
+        args = parser.parse_args([
+            "--native-bam", "n.bam", "--native-blow5", "n.blow5",
+            "--ivt-bam", "i.bam", "--ivt-blow5", "i.blow5", "--ref", "r.fa",
+            "--signal-backend", "f5c", "--chemistry", "rna004", "--align-threads", "3",
+        ])
+        assert args.native_fastq is None and args.ivt_fastq is None
+        assert (args.signal_backend, args.chemistry, args.align_threads) == ("f5c", "rna004", 3)
 
     def test_adds_required_arguments(self):
         """Test that all required arguments are added."""
@@ -129,6 +163,9 @@ class TestAddRunArgs:
 
         assert args.native_bam == "n.bam"
         assert args.ref == "r.fa"
+        assert args.signal_backend == "f5c"  # default
+        assert args.chemistry == "auto"  # default
+        assert args.align_threads is None
         assert args.min_depth == 15  # default
         assert args.depth_mode == "read_count"  # default
         assert args.cuda is None
@@ -231,6 +268,9 @@ class TestCmdRun:
         assert call_kwargs["depth_mode"] == sample_args_run.depth_mode
         assert call_kwargs["padding"] == sample_args_run.padding
         assert call_kwargs["min_mapq"] == sample_args_run.min_mapq
+        assert call_kwargs["signal_backend"] == "krill"
+        assert call_kwargs["chemistry"] == "auto"
+        assert call_kwargs["align_threads"] is None
 
     @patch("baleen.cli.run_pipeline_streaming")
     @patch("baleen.cli._validate_input_files")

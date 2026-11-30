@@ -63,6 +63,15 @@ RUN pip3 install pytest \
        fi \
     && chmod +x /usr/local/bin/baleen
 
+# krill: the default in-memory signal backend.  Installed from its own index
+# ONLY (PyPI's "krill" is an unrelated package with a higher version number),
+# CPU wheel, pinned; the build fails if it cannot construct an aligner.
+# The CPU build is used on purpose, for the same reason as f5c above: the GPU
+# is left to cuDTW.
+RUN pip3 install --no-cache-dir "krill==0.1.8" --no-deps \
+        --index-url https://loganylchen.github.io/krill-dist/simple/ \
+    && cd / && python3 -c "import krill; krill.Aligner(pore='rna002', use_gpu=False); print('OK: krill')"
+
 # Record the Python version so the runtime stage can verify it matches
 RUN python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' \
     > /tmp/python_version.txt
