@@ -28,6 +28,78 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _cgroup_cpu_quota(proc_cgroup: str, cgroup_root: str) -> Optional[float]:
+    """Smallest CPU quota (in CPUs) on this process's cgroup path, or ``None``.
+
+    Reads the process's cgroup from ``proc_cgroup`` and walks from it up to
+    the hierarchy root, so quotas set on a parent (systemd slices, a container
+    sharing the host cgroup namespace) are honoured too.  Supports cgroup v2
+    (``cpu.max``) and v1 (``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``).
+    """
+    root = Path(cgroup_root)
+    try:
+        lines = Path(proc_cgroup).read_text().splitlines()
+    except OSError:
+        lines = []
+    candidates: list[tuple[str, Path]] = []  # (kind, controller dir for the process)
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _hier, controllers, rel = parts
+        rel = rel.lstrip("/")
+        if controllers == "":
+            candidates.append(("v2", root / rel))
+        elif "cpu" in controllers.split(","):
+            for mount in (controllers, "cpu", "cpu,cpuacct", "cpuacct,cpu"):
+                if (root / mount).is_dir():
+                    candidates.append(("v1", root / mount / rel))
+                    break
+    if not candidates:  # no /proc info: look at the mount root only
+        candidates = [("v2", root), ("v1", root / "cpu")]
+
+    best: Optional[float] = None
+    for kind, leaf in candidates:
+        d = leaf
+        while True:
+            q: Optional[float] = None
+            try:
+                if kind == "v2":
+                    quota, period = (d / "cpu.max").read_text().split()[:2]
+                    if quota != "max":
+                        q = int(quota) / int(period)
+                else:
+                    quota_us = int((d / "cpu.cfs_quota_us").read_text())
+                    period_us = int((d / "cpu.cfs_period_us").read_text())
+                    if quota_us > 0 and period_us > 0:
+                        q = quota_us / period_us
+            except (OSError, ValueError):
+                pass
+            if q is not None:
+                best = q if best is None else min(best, q)
+            if d == root or root not in d.parents:
+                break
+            d = d.parent
+    return best
+
+
+def _available_cpus(
+    proc_cgroup: str = "/proc/self/cgroup",
+    cgroup_root: str = "/sys/fs/cgroup",
+) -> int:
+    """CPUs this process may use: the affinity mask (SLURM, taskset, cpusets),
+    further limited by any cgroup CPU quota on its cgroup path (e.g.
+    ``docker run --cpus``), which the affinity mask does not reflect."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:  # not available on every platform
+        n = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota(proc_cgroup, cgroup_root)
+    if quota is not None:
+        n = min(n, max(1, int(quota)))
+    return max(1, n)
+
+
 def _fmt_elapsed(seconds: float) -> str:
     """Format elapsed seconds into a human-readable string."""
     if seconds < 60:
@@ -1673,11 +1745,7 @@ def run_pipeline_streaming(
     ref_fasta = Path(ref_fasta)
 
     if align_threads is None:
-        try:
-            n_cpu = len(os.sched_getaffinity(0))
-        except AttributeError:  # not available on every platform
-            n_cpu = os.cpu_count() or 1
-        align_threads = max(1, n_cpu // max(threads, 1))
+        align_threads = max(1, _available_cpus() // max(threads, 1))
 
     # ---- Step 1: signal backend check ----
     f5c_version = ""
