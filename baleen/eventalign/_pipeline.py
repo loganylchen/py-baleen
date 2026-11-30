@@ -1669,7 +1669,9 @@ def run_pipeline_streaming(
         ``"dtw-hmm"`` (default): the DTW / kNN / HMM per-read probabilities
         and the Fisher site test.  ``"integrated"`` (RNA002 only): adds the
         single-molecule model (signal level + denoised DTW + base calling)
-        and the calibrated combined site test (extra TSV columns); read
+        and the calibrated combined site test, which becomes ``pvalue`` /
+        ``padj`` in the site TSV (the Fisher test moves to
+        ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; more columns are added); read
         calls in the BAM become P(site) x P(read | site).  ``"auto"``:
         integrated for RNA002, dtw-hmm otherwise.
 

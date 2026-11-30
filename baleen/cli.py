@@ -177,8 +177,9 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Per-read model. 'dtw-hmm' (default): DTW/kNN/HMM probabilities and the "
              "Fisher site test. 'integrated' (RNA002 only): single-molecule model on "
              "signal level + denoised DTW + base calling, with a calibrated combined "
-             "site test (extra columns in site_results.tsv). 'auto': integrated for "
-             "RNA002, dtw-hmm otherwise.",
+             "site test: pvalue/padj in site_results.tsv are that test (the Fisher "
+             "test moves to pvalue_dtw_hmm/padj_dtw_hmm; more columns are added). "
+             "'auto': integrated for RNA002, dtw-hmm otherwise.",
     )
 
     # Signal alignment

@@ -226,7 +226,15 @@ class TestIntegratedPipeline:
         assert len(rows) == outputs["n_total_sites"] > 0
         scored = [r for r in rows if r["llr_sm"] != "nan"]
         assert scored and all(0.0 <= float(r["p_site_sm"]) <= 1.0 for r in scored)
-        assert all(0.0 <= float(r["padj_combined"]) <= 1.0 for r in rows)
+        # pvalue / padj are the combined test; the Fisher test keeps its own columns
+        assert "pvalue_combined" not in header and header.count("padj") == 1
+        assert all(0.0 <= float(r["padj"]) <= 1.0 for r in rows)
+        assert all(0.0 <= float(r["padj_dtw_hmm"]) <= 1.0 for r in rows)
+        raw_dir = out_dir / "per_contig"
+        raw_rows = [l.split("\t") for f in sorted(raw_dir.glob("*.raw.tsv")) for l in f.read_text().splitlines()[1:]]
+        fisher = {(r[0], r[1]): (r[_TSV_COLUMNS.index("pvalue")], r[_TSV_COLUMNS.index("padj")]) for r in raw_rows}
+        assert {(r["contig"], r["position"]): (r["pvalue_dtw_hmm"], r["padj_dtw_hmm"]) for r in rows} == fisher
+        assert meta is not None and outputs["n_significant"] == sum(float(r["padj"]) < 0.05 for r in rows)
         cal = json.loads((out_dir / "calibration.json").read_text())
         assert cal["mode"] == "fallback" and cal["model_version"] == "sm-1"  # tiny run
         with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
