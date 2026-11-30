@@ -1,22 +1,21 @@
 """Integrated read model: worker-side scoring and run-level finalisation.
 
-With ``read_model="integrated"`` each contig worker, after the usual DTW /
-kNN / HMM stages, fits the single-molecule model at every position and
-computes the all-read statistics.  Because the site gate and the p-value
-calibration need all sites of the run, the worker writes *raw* per-contig
-files:
+With ``read_model="integrated"`` each contig worker fits the single-molecule
+model at every position and computes the all-read statistics, in place of
+the DTW / kNN / HMM stages (the raw-sample pairwise DTW is not computed).
+Because the site gate and the p-value calibration need all sites of the run,
+the worker writes *raw* per-contig files:
 
 - ``<safe>.reads.npz``: per-read posteriors P(read modified | site modified)
   (written first);
-- ``<safe>.raw.tsv``: DTW / HMM site columns + raw integrated statistics
-  (with a header; its presence marks the contig complete for resume).
+- ``<safe>.raw.tsv``: one row per position with the raw statistics (with a
+  header; its presence marks the contig complete for resume).
 
 After all workers finish, :func:`finalise_run` fits one
 :class:`~baleen.eventalign._calibration.Calibration`, writes
 ``calibration.json``, then each contig's final TSV slice and BAM slice.  A
 read call is ``P(site modified) x P(read modified | site modified)`` (the ML
-tag of the BAM), and every site column of the final TSV comes from this
-model:
+tag of the BAM), and the site columns shared with the DTW / HMM model are:
 
 - ``pvalue`` / ``padj``: the calibrated combined test (BH over the run);
 - ``mod_ratio``, ``ci_low``, ``ci_high``: fraction of native reads whose
@@ -26,11 +25,10 @@ model:
 - ``stoichiometry``: ``P(site modified) x pi``, the expected fraction of
   modified native reads (``pi``, the mixture proportion given that the site
   is modified, is ``pi_sm``);
-- ``n_native`` / ``n_ivt`` stay the reads with signal at the site.
+- ``n_native`` / ``n_ivt``: reads with signal at the site.
 
-These are NaN where the model could not be fitted (too few reads).  The DTW
-/ HMM Fisher test is kept as ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; the
-other extra columns are
+``mod_ratio`` ... ``stoichiometry`` are NaN where the model could not be
+fitted (too few reads).  The extra columns are
 :data:`~baleen.eventalign._aggregation.INTEGRATED_TSV_COLUMNS`.
 
 Public API
@@ -57,28 +55,26 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.stats import beta as beta_dist
 
-from baleen.eventalign._aggregation import (
-    INTEGRATED_TSV_COLUMNS,
-    _TSV_COLUMNS,
-    write_site_tsv_rows,
-)
+from baleen.eventalign._aggregation import INTEGRATED_TSV_COLUMNS, _TSV_COLUMNS
 from baleen.eventalign._calibration import apply_calibration, fit_calibration
 from baleen.eventalign._single_molecule import score_contig
 from baleen.eventalign._site_stats import site_statistics
 
 if TYPE_CHECKING:
-    from baleen.eventalign._aggregation import SiteResult
     from baleen.eventalign._pipeline import ContigResult
 
 logger = logging.getLogger(__name__)
 
 MODEL_VERSION = "sm-1"
+# Layout of the raw per-contig files; part of the resume fingerprint, so a
+# run started with another layout is rejected before any contig is processed.
+RAW_FORMAT_VERSION = 2
 RAW_EXTRA_COLUMNS = [
     "llr_sm", "pi_sm", "meanpost_diff", "z_feat", "z_dtw", "z_err", "n_sm_native", "n_sm_ivt",
 ]
-RAW_COLUMNS = _TSV_COLUMNS + RAW_EXTRA_COLUMNS
+RAW_SITE_COLUMNS = ["contig", "position", "kmer", "n_native", "n_ivt"]
+RAW_COLUMNS = RAW_SITE_COLUMNS + RAW_EXTRA_COLUMNS
 FINAL_COLUMNS = _TSV_COLUMNS + INTEGRATED_TSV_COLUMNS
-_COL = {name: i for i, name in enumerate(_TSV_COLUMNS)}
 RAW_SUFFIX = ".raw.tsv"
 READS_SUFFIX = ".reads.npz"
 CALIBRATION_FILENAME = "calibration.json"
@@ -90,13 +86,14 @@ def _fmt(v: float, spec: str) -> str:
 
 def write_raw_outputs(
     contig_result: "ContigResult",
-    sites: "list[SiteResult]",
     per_contig_dir: Path,
     safe_name: str,
 ) -> tuple[Path, Path]:
     """Score one contig with the integrated model and write its raw files.
 
-    Returns the raw TSV path and the per-read file path.
+    Every position of ``contig_result.positions`` becomes a row (their
+    distance matrices are not used).  Returns the raw TSV path and the
+    per-read file path.
     """
     table = contig_result.features
     positions = sorted(contig_result.positions)
@@ -131,40 +128,38 @@ def write_raw_outputs(
     with tmp.open("w", newline="") as fh:
         writer = csv.writer(fh, delimiter="\t")
         writer.writerow(RAW_COLUMNS)
-        for site in sites:
-            legacy = _legacy_row(site)
-            st = stats.get(site.position)
+        for p in positions:
+            pr = contig_result.positions[p]
+            st = stats.get(p)
             extra = ["nan"] * 6 + ["0", "0"] if st is None else [
                 _fmt(st.llr_sm, ".6g"), _fmt(st.pi_sm, ".6f"), _fmt(st.meanpost_diff, ".6f"),
                 _fmt(st.z_feat, ".6f"), _fmt(st.z_dtw, ".6f"), _fmt(st.z_err, ".6f"),
                 str(st.n_sm_native), str(st.n_sm_ivt),
             ]
-            writer.writerow(legacy + extra)
+            writer.writerow([
+                contig_result.contig, p, pr.reference_kmer, pr.n_native_reads, pr.n_ivt_reads,
+            ] + extra)
     os.replace(tmp, raw_path)
     return raw_path, reads_path
 
 
-def _legacy_row(site: "SiteResult") -> list[str]:
-    import io
-
-    buf = io.StringIO()
-    write_site_tsv_rows(buf, [site])
-    return buf.getvalue().rstrip("\r\n").split("\t")
-
-
 def _read_raw(path: Path) -> tuple[list[list[str]], dict[str, np.ndarray]]:
+    """Site columns (as written) and the numeric raw statistics of one contig."""
     with path.open(newline="") as fh:
         reader = csv.reader(fh, delimiter="\t")
         header = next(reader)
         if header != RAW_COLUMNS:
-            raise ValueError(f"Unexpected columns in {path}; delete it to recompute")
+            raise ValueError(
+                f"Unexpected columns in {path} (written by another baleen version?); "
+                "delete the per_contig directory to recompute"
+            )
         rows = [r for r in reader if r]
-    n_legacy = len(_TSV_COLUMNS)
+    n_site = len(RAW_SITE_COLUMNS)
     cols = {}
     for j, name in enumerate(RAW_EXTRA_COLUMNS):
-        cols[name] = np.array([float(r[n_legacy + j]) for r in rows], dtype=np.float64)
+        cols[name] = np.array([float(r[n_site + j]) for r in rows], dtype=np.float64)
     cols["position"] = np.array([int(r[1]) for r in rows], dtype=np.int64)
-    return [r[:n_legacy] for r in rows], cols
+    return [r[:n_site] for r in rows], cols
 
 
 def read_call_summaries(
@@ -253,8 +248,8 @@ def finalise_run(
     """
     loaded = []
     for contig, raw, reads in sorted(raw_paths, key=lambda t: t[0]):
-        legacy, cols = _read_raw(raw)
-        loaded.append((contig, raw, reads, legacy, cols))
+        site_rows, cols = _read_raw(raw)
+        loaded.append((contig, raw, reads, site_rows, cols))
 
     def cat(name: str) -> np.ndarray:
         parts = [c[name] for *_rest, c in loaded]
@@ -275,8 +270,8 @@ def finalise_run(
     bam_jobs = []
     offset = 0
     n_sig = 0
-    for contig, raw, reads, legacy, cols in loaded:
-        n = len(legacy)
+    for contig, raw, reads, site_rows, cols in loaded:
+        n = len(site_rows)
         sl = slice(offset, offset + n)
         offset += n
         p_site = out["p_site"][sl]
@@ -288,14 +283,18 @@ def finalise_run(
         with tmp.open("w", newline="") as fh:
             writer = csv.writer(fh, delimiter="\t")
             for i in range(n):
-                row = list(legacy[i])
-                dtw_hmm_p, dtw_hmm_padj = row[_COL["pvalue"]], row[_COL["padj"]]
-                row[_COL["pvalue"]] = f"{pvalue[i]:.6e}"
-                row[_COL["padj"]] = f"{padj[i]:.6e}"
-                for name in ("mod_ratio", "ci_low", "ci_high", "effect_size", "mean_p_mod"):
-                    row[_COL[name]] = _fmt(calls[name][i], ".6f")
-                row[_COL["stoichiometry"]] = _fmt(stoichiometry[i], ".6f")
-                writer.writerow(row + [
+                contig_name, position, kmer, n_native, n_ivt = site_rows[i]
+                writer.writerow([
+                    contig_name, position, kmer,
+                    _fmt(calls["mod_ratio"][i], ".6f"),
+                    _fmt(calls["ci_low"][i], ".6f"),
+                    _fmt(calls["ci_high"][i], ".6f"),
+                    f"{pvalue[i]:.6e}",
+                    f"{padj[i]:.6e}",
+                    _fmt(calls["effect_size"][i], ".6f"),
+                    n_native, n_ivt,
+                    _fmt(calls["mean_p_mod"][i], ".6f"),
+                    _fmt(stoichiometry[i], ".6f"),
                     _fmt(cols["pi_sm"][i], ".6f"),
                     _fmt(cols["llr_sm"][i], ".6g"),
                     _fmt(p_site[i], ".6f"),
@@ -304,8 +303,6 @@ def finalise_run(
                     _fmt(cols["z_dtw"][i], ".6f"),
                     _fmt(cols["z_err"][i], ".6f"),
                     _fmt(out["z_combined"][sl][i], ".6f"),
-                    dtw_hmm_p,
-                    dtw_hmm_padj,
                     str(int(cols["n_sm_native"][i])),
                     str(int(cols["n_sm_ivt"][i])),
                 ])

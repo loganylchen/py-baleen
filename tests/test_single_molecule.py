@@ -204,7 +204,7 @@ class TestIntegratedPipeline:
         import json
         import importlib
 
-        from tests.test_krill_backend import FakeAligner, TestStreamingPipelineWithKrill
+        from tests.test_krill_backend import W, FakeAligner, TestStreamingPipelineWithKrill
 
         from baleen.eventalign import _krill_backend as kb
         from baleen.eventalign import _pipeline
@@ -218,6 +218,16 @@ class TestIntegratedPipeline:
         kwargs = dict(output_dir=out_dir, min_depth=1, min_mapq=0, use_cuda=False, threads=1,
                       signal_backend="krill", read_model="integrated", keep_intermediate=True)
         args = (p["native_bam"], None, p["native_blow5"], p["ivt_bam"], None, p["ivt_blow5"], p["ref"])
+        # Record every DTW call: the raw-sample pass of the DTW / HMM model must not run,
+        # only the block-mean pass (signals 5x shorter than the raw windows).
+        real_dtw = _pipeline._cuda_dtw.dtw_multi_position_pairwise
+        dtw_lengths: list[int] = []
+
+        def spy(position_signals, **kw):
+            dtw_lengths.extend(len(x) for sigs in position_signals for x in sigs)
+            return real_dtw(position_signals, **kw)
+
+        monkeypatch.setattr(_pipeline._cuda_dtw, "dtw_multi_position_pairwise", spy)
         outputs, meta = _pipeline.run_pipeline_streaming(*args, **kwargs)
         lines = (out_dir / "site_results.tsv").read_text().splitlines()
         header = lines[0].split("\t")
@@ -226,15 +236,12 @@ class TestIntegratedPipeline:
         assert len(rows) == outputs["n_total_sites"] > 0
         scored = [r for r in rows if r["llr_sm"] != "nan"]
         assert scored and all(0.0 <= float(r["p_site_sm"]) <= 1.0 for r in scored)
-        # every site column comes from the integrated model; only the Fisher test is kept aside
-        assert "pvalue_combined" not in header and "stoichiometry_sm" not in header
+        # every site column comes from the integrated model; the DTW / HMM stages are not run
+        assert not {"pvalue_combined", "stoichiometry_sm", "pvalue_dtw_hmm", "padj_dtw_hmm"} & set(header)
         assert all(0.0 <= float(r["padj"]) <= 1.0 for r in rows)
-        assert all(0.0 <= float(r["padj_dtw_hmm"]) <= 1.0 for r in rows)
-        raw_dir = out_dir / "per_contig"
-        raw_rows = [l.split("\t") for f in sorted(raw_dir.glob("*.raw.tsv")) for l in f.read_text().splitlines()[1:]]
-        fisher = {(r[0], r[1]): (r[_TSV_COLUMNS.index("pvalue")], r[_TSV_COLUMNS.index("padj")]) for r in raw_rows}
-        assert {(r["contig"], r["position"]): (r["pvalue_dtw_hmm"], r["padj_dtw_hmm"]) for r in rows} == fisher
         assert outputs["n_significant"] == sum(float(r["padj"]) < 0.05 for r in rows)
+        raw_window = 3 * W  # padding = 1: three positions of W samples each
+        assert dtw_lengths and max(dtw_lengths) <= raw_window // 5 + 1
         for r in scored:
             assert float(r["stoichiometry"]) == pytest.approx(float(r["p_site_sm"]) * float(r["pi_sm"]), abs=2e-6)
             assert 0.0 <= float(r["mean_p_mod"]) <= float(r["p_site_sm"]) + 1e-6
@@ -257,6 +264,14 @@ class TestIntegratedPipeline:
                             lambda **kw: (_ for _ in ()).throw(AssertionError("recomputed")))
         _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
         assert (out_dir / "site_results.tsv").read_text() == before
+        # raw files of another layout are rejected up front, not at finalisation
+        params = out_dir / "per_contig" / ".run_params.json"
+        fingerprint = json.loads(params.read_text())
+        assert fingerprint["params"]["raw_format_version"] == 2
+        fingerprint["params"]["raw_format_version"] = 1
+        params.write_text(json.dumps(fingerprint))
+        with pytest.raises(RuntimeError, match="raw_format_version"):
+            _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
 
     def test_integrated_rejects_rna004(self, tmp_path) -> None:
         from baleen.eventalign import _pipeline
@@ -272,7 +287,7 @@ def test_raw_outputs_for_contig_without_positions(tmp_path) -> None:
     from baleen.eventalign._pipeline import ContigResult
 
     empty = ContigResult(contig="c", native_depth=1.0, ivt_depth=1.0, positions={})
-    raw, reads = write_raw_outputs(empty, [], tmp_path, "c")
+    raw, reads = write_raw_outputs(empty, tmp_path, "c")
     assert raw.read_text().strip().split("\t") == RAW_COLUMNS
     assert count_raw_sites(raw) == 0
     assert completed_raw(tmp_path, "c") == (raw, reads)
