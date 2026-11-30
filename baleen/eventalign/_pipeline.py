@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Literal, Optional, Protocol, TypedDict, Union, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypedDict, Union, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,6 +21,9 @@ from baleen import _cuda_dtw
 from baleen.eventalign import _bam
 from baleen.eventalign import _f5c
 from baleen.eventalign import _signal
+
+if TYPE_CHECKING:
+    from baleen.eventalign._features import ReadFeatureTable
 
 logger = logging.getLogger(__name__)
 
@@ -291,6 +294,10 @@ class ContigResult:
     native_depth: float
     ivt_depth: float
     positions: dict[int, PositionResult]
+    # Per-read features for the single-molecule model (None unless requested).
+    # A plain class-level default, so pickles written before this field
+    # existed load with ``features is None``.
+    features: Optional["ReadFeatureTable"] = None
 
 
 @dataclass
@@ -578,9 +585,11 @@ def _krill_contig_signals(
     primary_only: bool,
     min_mapq: int,
     max_reads: Optional[int],
-) -> tuple[dict[int, _signal.PositionSignals], ...]:
+) -> tuple[tuple[dict[int, _signal.PositionSignals], ...], tuple[list[Any], ...]]:
     """Per-position signals of one contig for each ``(bam, blow5, allowed_reads)``
-    condition, via the krill backend (same read selection as the f5c path)."""
+    condition, via the krill backend (same read selection as the f5c path).
+
+    Returns the per-condition signals and the selected reads."""
     import pysam
 
     from baleen.eventalign._krill_backend import extract_contig_signals_krill
@@ -588,17 +597,75 @@ def _krill_contig_signals(
     with pysam.FastaFile(str(ref_fasta)) as fasta:
         ref_seq = fasta.fetch(contig)
     out = []
+    selected = []
     for bam, blow5, allowed in conditions:
         reads, _ = _bam.select_contig_reads(
             bam, contig,
             primary_only=primary_only, min_mapq=min_mapq,
             max_reads=max_reads, allowed_reads=allowed, _validated=True,
         )
+        selected.append(reads)
         out.append(extract_contig_signals_krill(
             reads, contig, ref_seq, blow5,
             chemistry=chemistry, num_thread=align_threads,
         ))
-    return tuple(out)
+    return tuple(out), tuple(selected)
+
+
+def _build_read_features(
+    contig: str,
+    ref_fasta: Path,
+    native_by_pos: dict[int, _signal.PositionSignals],
+    ivt_by_pos: dict[int, _signal.PositionSignals],
+    selected_reads: tuple[list[Any], ...],
+    position_data: list[tuple[int, str, list[str], list[str], list[NDArray[np.float32]]]],
+    *,
+    use_cuda: Optional[bool],
+    num_cuda_streams: int,
+    cuda_device: int,
+    gpu_memory_bytes: Optional[int],
+    num_workers: int,
+) -> "ReadFeatureTable":
+    """Per-read features of one contig (see :mod:`baleen.eventalign._features`)."""
+    import pysam
+
+    from baleen.eventalign._features import (
+        basecall_observations,
+        block_mean,
+        distance_to_control,
+        signal_features,
+    )
+
+    native_reads, ivt_reads = selected_reads
+    table = signal_features(
+        native_by_pos, ivt_by_pos,
+        [r.query_name for r in native_reads], [r.query_name for r in ivt_reads],
+    )
+    with pysam.FastaFile(str(ref_fasta)) as fasta:
+        ref_seq = fasta.fetch(contig)
+    basecall_observations(table, native_reads, ref_seq, native=True)
+    basecall_observations(table, ivt_reads, ref_seq, native=False)
+
+    # Denoised DTW: the same padded windows as the main pass, on 5-sample
+    # block means; only each read's median distance to the controls is kept.
+    matrices = _run_chunked_dtw(
+        [[block_mean(s, 5) for s in sigs] for (_p, _k, _n, _i, sigs) in position_data],
+        use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device,
+        gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers,
+    )
+    d2c = np.full(table.ev_mean.shape, np.nan, dtype=np.float32)
+    for (pos, _kmer, nat_names, ivt_names, _sigs), matrix in zip(position_data, matrices):
+        col = table.column(pos)
+        if not 0 <= col < table.n_columns:
+            continue
+        dist = distance_to_control(matrix, len(nat_names))
+        keys = [(True, n) for n in nat_names] + [(False, n) for n in ivt_names]
+        for key, value in zip(keys, dist):
+            row = table.row_of.get(key)
+            if row is not None:
+                d2c[row, col] = value
+    table.d2c_bm5 = d2c
+    return table
 
 
 def _process_contig(
@@ -635,6 +702,7 @@ def _process_contig(
     signal_backend: str = "f5c",
     chemistry: Optional[str] = None,
     align_threads: int = 1,
+    collect_features: bool = False,
 ) -> tuple[str, ContigResult]:
     """Process a single contig: read selection → event alignment → signal extraction → DTW.
 
@@ -673,6 +741,11 @@ def _process_contig(
         Pore model; required for the krill backend.
     align_threads : int
         Threads for the krill aligner.
+    collect_features : bool
+        Also build the per-read :class:`ReadFeatureTable` (signal level,
+        block-mean DTW distance to control, base-calling observations) and
+        attach it as ``ContigResult.features``.  Costs one extra, cheaper DTW
+        pass on 5-sample block means.
     ... (other params match run_pipeline)
 
     Returns
@@ -697,6 +770,7 @@ def _process_contig(
     allowed_ivt = load_read_ids(allowed_ivt_reads_path)
 
     _max_reads = subsample_n if subsample else None
+    selected_reads: Optional[tuple[list[Any], ...]] = None
     native_contig_bam: Optional[Path] = None
     ivt_contig_bam: Optional[Path] = None
     native_tsv = contig_tmp / "native.eventalign.tsv"
@@ -706,7 +780,7 @@ def _process_contig(
             raise ValueError("chemistry is required for the krill signal backend")
         logger.info("    Aligning signals in memory (krill, %s)...", chemistry)
         ea_t0 = time.perf_counter()
-        native_by_pos, ivt_by_pos = _krill_contig_signals(
+        (native_by_pos, ivt_by_pos), selected_reads = _krill_contig_signals(
             contig,
             ((native_bam, native_blow5, allowed_native), (ivt_bam, ivt_blow5, allowed_ivt)),
             ref_fasta,
@@ -857,6 +931,22 @@ def _process_contig(
 
     dtw_elapsed = _fmt_elapsed(time.perf_counter() - dtw_t0)
 
+    features = None
+    if collect_features and position_results:
+        if selected_reads is None:  # f5c path: same selection as split_bam_contig
+            selected_reads = tuple(
+                _bam.select_contig_reads(
+                    bam, contig, primary_only=primary_only, min_mapq=min_mapq,
+                    max_reads=_max_reads, allowed_reads=allowed, _validated=True,
+                )[0]
+                for bam, allowed in ((native_bam, allowed_native), (ivt_bam, allowed_ivt))
+            )
+        features = _build_read_features(
+            contig, ref_fasta, native_by_pos, ivt_by_pos, selected_reads, position_data,
+            use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device,
+            gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers,
+        )
+
     native_depth = native_stats[contig].mean_depth
     ivt_depth = ivt_stats[contig].mean_depth
     result = ContigResult(
@@ -864,6 +954,7 @@ def _process_contig(
         native_depth=native_depth,
         ivt_depth=ivt_depth,
         positions=position_results,
+        features=features,
     )
     contig_elapsed = _fmt_elapsed(time.perf_counter() - contig_t0)
     logger.info(
