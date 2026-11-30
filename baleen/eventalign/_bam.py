@@ -15,7 +15,7 @@ import logging
 from pathlib import Path
 import tempfile
 import time
-from typing import Literal, Optional, Protocol, Union, cast
+from typing import Any, Literal, Optional, Protocol, Union, cast
 
 import numpy as np
 
@@ -448,6 +448,80 @@ def filter_contigs(
     return passed, results
 
 
+def select_contig_reads(
+    bam_path: PathLike,
+    contig: str,
+    *,
+    primary_only: bool = True,
+    min_mapq: int = 0,
+    max_reads: Optional[int] = None,
+    allowed_reads: Optional[set[str]] = None,
+    _validated: bool = False,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Return the reads of one contig that the pipeline analyses.
+
+    Applies the primary / MAPQ / allowed-read filters, then (if
+    ``max_reads`` is set and exceeded) a reproducible subsample with a
+    fixed seed.  Every signal backend uses this, so all of them see the
+    same reads.
+
+    Parameters
+    ----------
+    bam_path : str or pathlib.Path
+        Path to an indexed source BAM file.
+    contig : str
+        Contig name to extract.
+    primary_only : bool, optional
+        If ``True``, include only primary alignments.
+    min_mapq : int, optional
+        Minimum read mapping quality to include.
+    max_reads : int, optional
+        Subsample to at most this many reads (seed 42, order preserved).
+    allowed_reads : set of str, optional
+        Restrict to reads whose ``query_name`` is in this set.  Applied
+        *before* the subsample, so the subsample is always a subset of the
+        allowed reads.
+
+    Returns
+    -------
+    tuple[list[pysam.AlignedSegment], dict]
+        The selected reads in coordinate order, and the BAM header as a
+        dict.
+    """
+    bam_path = Path(bam_path)
+    if not _validated:
+        validate_bam(bam_path)
+
+    with pysam.AlignmentFile(str(bam_path), "rb") as in_bam:
+        if contig not in in_bam.references:
+            raise ValueError(f"Contig '{contig}' not found in BAM: {bam_path}")
+
+        header_dict = in_bam.header.to_dict()
+
+        # `bam.fetch()` on an indexed BAM returns reads in coordinate order
+        # (validate_bam upstream guarantees the index is present).
+        reads = [
+            r for r in in_bam.fetch(contig=contig)
+            if _read_passes_filters(
+                r,
+                primary_only=primary_only,
+                min_mapq=min_mapq,
+                allowed_reads=allowed_reads,
+            )
+        ]
+
+    if max_reads is not None and len(reads) > max_reads:
+        n_before = len(reads)
+        rng = np.random.default_rng(42)
+        indices = np.sort(rng.choice(len(reads), max_reads, replace=False))
+        reads = [reads[i] for i in indices]
+        logger.info(
+            "Subsampled %d → %d reads for contig %s",
+            n_before, max_reads, contig,
+        )
+    return reads, header_dict
+
+
 def split_bam_contig(
     bam_path: PathLike,
     contig: str,
@@ -485,48 +559,26 @@ def split_bam_contig(
     """
     bam_path = Path(bam_path)
     output_dir = Path(output_dir)
-    if not _validated:
-        validate_bam(bam_path)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_bam = output_dir / f"{contig}.bam"
 
-    n_written = 0
     t0 = time.perf_counter()
-    with pysam.AlignmentFile(str(bam_path), "rb") as in_bam:
-        if contig not in in_bam.references:
-            raise ValueError(f"Contig '{contig}' not found in BAM: {bam_path}")
-
-        header_dict = in_bam.header.to_dict()
-
-        # Collect filtered reads, then optionally subsample.
-        # `bam.fetch()` on an indexed BAM returns reads in coordinate order
-        # (validate_bam upstream guarantees the index is present), so the
-        # output is already sorted — no external `pysam.sort` needed.
-        reads = [
-            r for r in in_bam.fetch(contig=contig)
-            if _read_passes_filters(
-                r,
-                primary_only=primary_only,
-                min_mapq=min_mapq,
-                allowed_reads=allowed_reads,
-            )
-        ]
-
-        if max_reads is not None and len(reads) > max_reads:
-            n_before = len(reads)
-            rng = np.random.default_rng(42)
-            indices = np.sort(rng.choice(len(reads), max_reads, replace=False))
-            reads = [reads[i] for i in indices]
-            logger.info(
-                "Subsampled %d → %d reads for contig %s",
-                n_before, max_reads, contig,
-            )
-
-        with pysam.AlignmentFile(str(out_bam), "wb", header=header_dict) as out:
-            for read in reads:
-                out.write(read)
-        n_written = len(reads)
+    reads, header_dict = select_contig_reads(
+        bam_path,
+        contig,
+        primary_only=primary_only,
+        min_mapq=min_mapq,
+        max_reads=max_reads,
+        allowed_reads=allowed_reads,
+        _validated=_validated,
+    )
+    # `select_contig_reads` keeps coordinate order, so the output is
+    # already sorted — no external `pysam.sort` needed.
+    with pysam.AlignmentFile(str(out_bam), "wb", header=header_dict) as out:
+        for read in reads:
+            out.write(read)
+    n_written = len(reads)
 
     pysam.index(str(out_bam))
 

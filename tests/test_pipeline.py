@@ -430,6 +430,28 @@ class TestRunPipeline:
         assert output_file.exists()
 
 
+class TestRunChunkedDtw:
+    def test_chunking_preserves_results_and_order(self) -> None:
+        rng = np.random.default_rng(0)
+        signal_lists = [
+            [rng.normal(size=int(rng.integers(5, 40))).astype(np.float32) for _ in range(n)]
+            for n in (3, 5, 2, 4)
+        ]
+        kwargs = dict(use_cuda=False, num_cuda_streams=1, cuda_device=0, num_workers=1)
+        one_chunk = pipeline_mod._run_chunked_dtw(signal_lists, gpu_memory_bytes=10**12, **kwargs)
+        # A limit below any single position forces one position per chunk.
+        many_chunks = pipeline_mod._run_chunked_dtw(signal_lists, gpu_memory_bytes=1, **kwargs)
+        assert [m.shape for m in one_chunk] == [(3, 3), (5, 5), (2, 2), (4, 4)]
+        for a, b in zip(one_chunk, many_chunks):
+            np.testing.assert_array_equal(a, b)
+
+    def test_empty_input(self) -> None:
+        assert pipeline_mod._run_chunked_dtw(
+            [], use_cuda=False, num_cuda_streams=1, cuda_device=0,
+            gpu_memory_bytes=None, num_workers=1,
+        ) == []
+
+
 class TestSaveLoadResults:
     def test_round_trip_pickle(self, tmp_path: Path) -> None:
         matrix = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)

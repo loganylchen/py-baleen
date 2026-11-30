@@ -132,6 +132,15 @@ class TestValidateResumeCompatibility:
         # No exception.
         _validate_resume_compatibility(per, fp)
 
+    def test_schema_version_mismatch_raises(self, tmp_path: Path) -> None:
+        paths = _make_inputs(tmp_path)
+        per = tmp_path / "per_contig"
+        per.mkdir()
+        fp = _baseline_fingerprint(paths)
+        _write_resume_fingerprint(per, {**fp, "schema_version": 0})
+        with pytest.raises(RuntimeError, match="schema_version"):
+            _validate_resume_compatibility(per, fp)
+
     def test_mismatch_lists_diffs(self, tmp_path: Path) -> None:
         paths = _make_inputs(tmp_path)
         per = tmp_path / "per_contig"
@@ -177,13 +186,29 @@ class TestValidateResumeCompatibility:
         assert leftovers == []
 
 
-def _write_tsv(path: Path, padj_values: list[float]) -> None:
-    """Tiny helper that mimics the columns inspected by _scan_completed_contigs."""
-    header = "contig\tposition\treference_kmer\tpadj\n"
-    with path.open("w") as fh:
-        fh.write(header)
-        for i, p in enumerate(padj_values):
-            fh.write(f"ctg\t{i}\tAAAAA\t{p}\n")
+def _write_tsv(path: Path, padj_values: list[float], *, header: bool = False) -> None:
+    """Write a per-contig slice exactly as the streaming worker does
+    (headerless rows from ``write_site_tsv_rows``); optionally prepend the
+    merged-file header to check that it is skipped.
+    """
+    from baleen.eventalign._aggregation import (
+        SiteResult,
+        write_site_tsv_header,
+        write_site_tsv_rows,
+    )
+
+    sites = [
+        SiteResult(
+            contig="ctg", position=i + 1, kmer="AAAAA", mod_ratio=0.5,
+            ci_low=0.1, ci_high=0.9, pvalue=p, padj=p, effect_size=0.2,
+            n_native=10, n_ivt=10, mean_p_mod=0.5, stoichiometry=0.5,
+        )
+        for i, p in enumerate(padj_values)
+    ]
+    with path.open("w", newline="") as fh:
+        if header:
+            write_site_tsv_header(fh)
+        write_site_tsv_rows(fh, sites)
 
 
 class TestScanCompletedContigs:
@@ -200,6 +225,31 @@ class TestScanCompletedContigs:
         assert s.n_significant == 2  # padj < 0.05
         assert s.tsv_path == per / f"{safe}.tsv"
         assert s.bam_path == per / f"{safe}.bam"
+
+    def test_header_row_is_not_counted(self, tmp_path: Path) -> None:
+        per = tmp_path / "per_contig"
+        per.mkdir()
+        safe = _sanitize_contig_filename("ctg_a")
+        _write_tsv(per / f"{safe}.tsv", padj_values=[0.001, 0.5], header=True)
+        result = _scan_completed_contigs(per, ["ctg_a"], write_bam=False)
+        assert result["ctg_a"].n_sites == 2
+        assert result["ctg_a"].n_significant == 1
+
+    def test_contig_named_contig_is_counted(self, tmp_path: Path) -> None:
+        from baleen.eventalign._aggregation import SiteResult, write_site_tsv_rows
+
+        per = tmp_path / "per_contig"
+        per.mkdir()
+        site = SiteResult(
+            contig="contig", position=1, kmer="AAAAA", mod_ratio=0.5, ci_low=0.1,
+            ci_high=0.9, pvalue=0.01, padj=0.01, effect_size=0.2, n_native=10,
+            n_ivt=10, mean_p_mod=0.5, stoichiometry=0.5,
+        )
+        with (per / f"{_sanitize_contig_filename('contig')}.tsv").open("w", newline="") as fh:
+            write_site_tsv_rows(fh, [site, site])
+        result = _scan_completed_contigs(per, ["contig"], write_bam=False)
+        assert result["contig"].n_sites == 2
+        assert result["contig"].n_significant == 2
 
     def test_missing_tsv_skipped(self, tmp_path: Path) -> None:
         per = tmp_path / "per_contig"
