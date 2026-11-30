@@ -1,29 +1,43 @@
 """Integrated read model: worker-side scoring and run-level finalisation.
 
 With ``read_model="integrated"`` each contig worker, after the usual DTW /
-kNN / HMM stages (whose legacy site columns are kept), fits the
-single-molecule model at every position and computes the all-read
-statistics.  Because the site gate and the p-value calibration need all
-sites of the run, the worker writes *raw* per-contig files:
+kNN / HMM stages, fits the single-molecule model at every position and
+computes the all-read statistics.  Because the site gate and the p-value
+calibration need all sites of the run, the worker writes *raw* per-contig
+files:
 
-- ``<safe>.raw.tsv``: legacy site columns + raw integrated statistics
-  (with a header; its presence marks the contig complete for resume);
-- ``<safe>.reads.npz``: per-read posteriors (written first, only when a
-  read BAM is requested).
+- ``<safe>.reads.npz``: per-read posteriors P(read modified | site modified)
+  (written first);
+- ``<safe>.raw.tsv``: DTW / HMM site columns + raw integrated statistics
+  (with a header; its presence marks the contig complete for resume).
 
 After all workers finish, :func:`finalise_run` fits one
 :class:`~baleen.eventalign._calibration.Calibration`, writes
-``calibration.json``, then each contig's final TSV slice (legacy columns +
-:data:`~baleen.eventalign._aggregation.INTEGRATED_TSV_COLUMNS`) and BAM
-slice (ML = P(site modified) x P(read modified | site modified)).  In the
-final TSV ``pvalue`` / ``padj`` are the calibrated combined test; the DTW /
-HMM Fisher test of the legacy columns is kept as ``pvalue_dtw_hmm`` /
-``padj_dtw_hmm``.
+``calibration.json``, then each contig's final TSV slice and BAM slice.  A
+read call is ``P(site modified) x P(read modified | site modified)`` (the ML
+tag of the BAM), and every site column of the final TSV comes from this
+model:
+
+- ``pvalue`` / ``padj``: the calibrated combined test (BH over the run);
+- ``mod_ratio``, ``ci_low``, ``ci_high``: fraction of native reads whose
+  call exceeds ``mod_threshold``, with its Beta 95% interval;
+- ``mean_p_mod``: mean call of the native reads;
+- ``effect_size``: mean call of the native minus the control reads;
+- ``stoichiometry``: ``P(site modified) x pi``, the expected fraction of
+  modified native reads (``pi``, the mixture proportion given that the site
+  is modified, is ``pi_sm``);
+- ``n_native`` / ``n_ivt`` stay the reads with signal at the site.
+
+These are NaN where the model could not be fitted (too few reads).  The DTW
+/ HMM Fisher test is kept as ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; the
+other extra columns are
+:data:`~baleen.eventalign._aggregation.INTEGRATED_TSV_COLUMNS`.
 
 Public API
 ----------
 - ``MODEL_VERSION``
 - ``write_raw_outputs(...)``
+- ``read_call_summaries(...)``
 - ``finalise_run(...)``
 """
 
@@ -40,6 +54,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
 
 import numpy as np
+from numpy.typing import NDArray
+from scipy.stats import beta as beta_dist
 
 from baleen.eventalign._aggregation import (
     INTEGRATED_TSV_COLUMNS,
@@ -62,8 +78,7 @@ RAW_EXTRA_COLUMNS = [
 ]
 RAW_COLUMNS = _TSV_COLUMNS + RAW_EXTRA_COLUMNS
 FINAL_COLUMNS = _TSV_COLUMNS + INTEGRATED_TSV_COLUMNS
-_PVALUE_COL = _TSV_COLUMNS.index("pvalue")
-_PADJ_COL = _TSV_COLUMNS.index("padj")
+_COL = {name: i for i, name in enumerate(_TSV_COLUMNS)}
 RAW_SUFFIX = ".raw.tsv"
 READS_SUFFIX = ".reads.npz"
 CALIBRATION_FILENAME = "calibration.json"
@@ -78,12 +93,10 @@ def write_raw_outputs(
     sites: "list[SiteResult]",
     per_contig_dir: Path,
     safe_name: str,
-    *,
-    write_reads: bool,
-) -> tuple[Path, Optional[Path]]:
+) -> tuple[Path, Path]:
     """Score one contig with the integrated model and write its raw files.
 
-    Returns the raw TSV path and the per-read file path (or ``None``).
+    Returns the raw TSV path and the per-read file path.
     """
     table = contig_result.features
     positions = sorted(contig_result.positions)
@@ -96,24 +109,22 @@ def write_raw_outputs(
         stats = site_statistics(table, fits, positions)
 
     per_contig_dir.mkdir(parents=True, exist_ok=True)
-    reads_path: Optional[Path] = None
-    if write_reads:
-        reads_path = per_contig_dir / f"{safe_name}{READS_SUFFIX}"
-        rows, pos, post = [], [], []
-        for p, fit in fits.items():
-            rows.append(fit.rows.astype(np.int32))
-            pos.append(np.full(len(fit.rows), p, dtype=np.int32))
-            post.append(fit.post.astype(np.float32))
-        tmp = reads_path.with_name(reads_path.name + ".tmp.npz")
-        np.savez_compressed(
-            tmp,
-            read_names=np.array(table.read_names if table is not None else [], dtype=object),
-            is_native=table.is_native if table is not None else np.zeros(0, dtype=bool),
-            row=np.concatenate(rows) if rows else np.zeros(0, np.int32),
-            pos=np.concatenate(pos) if pos else np.zeros(0, np.int32),
-            post=np.concatenate(post) if post else np.zeros(0, np.float32),
-        )
-        os.replace(tmp, reads_path)
+    reads_path = per_contig_dir / f"{safe_name}{READS_SUFFIX}"
+    rows, pos, post = [], [], []
+    for p, fit in fits.items():
+        rows.append(fit.rows.astype(np.int32))
+        pos.append(np.full(len(fit.rows), p, dtype=np.int32))
+        post.append(fit.post.astype(np.float32))
+    tmp = reads_path.with_name(reads_path.name + ".tmp.npz")
+    np.savez_compressed(
+        tmp,
+        read_names=np.array(table.read_names if table is not None else [], dtype=object),
+        is_native=table.is_native if table is not None else np.zeros(0, dtype=bool),
+        row=np.concatenate(rows) if rows else np.zeros(0, np.int32),
+        pos=np.concatenate(pos) if pos else np.zeros(0, np.int32),
+        post=np.concatenate(post) if post else np.zeros(0, np.float32),
+    )
+    os.replace(tmp, reads_path)
 
     raw_path = per_contig_dir / f"{safe_name}{RAW_SUFFIX}"
     tmp = raw_path.with_suffix(raw_path.suffix + ".tmp")
@@ -156,14 +167,71 @@ def _read_raw(path: Path) -> tuple[list[list[str]], dict[str, np.ndarray]]:
     return [r[:n_legacy] for r in rows], cols
 
 
+def read_call_summaries(
+    reads_npz: Path,
+    positions: NDArray[np.int64],
+    p_site: NDArray[np.float64],
+    mod_threshold: float,
+) -> dict[str, NDArray[np.float64]]:
+    """Per-site summaries of the read calls ``P(site) x P(read | site)``.
+
+    Parameters
+    ----------
+    reads_npz
+        Per-read file of one contig (see :func:`write_raw_outputs`).
+    positions, p_site
+        The contig's site positions and their ``P(site modified)``.
+    mod_threshold
+        A read counts as modified when its call exceeds this.
+
+    Returns
+    -------
+    dict
+        ``mod_ratio``, ``ci_low``, ``ci_high``, ``mean_p_mod`` (native reads)
+        and ``effect_size`` (native minus control mean call), one value per
+        site; NaN where no read of the needed kind was scored.
+    """
+    n = len(positions)
+    out = {k: np.full(n, np.nan) for k in ("mod_ratio", "ci_low", "ci_high", "mean_p_mod", "effect_size")}
+    data = np.load(reads_npz, allow_pickle=True)
+    post = data["post"].astype(np.float64)
+    if n == 0 or len(post) == 0:
+        return out
+    order = np.argsort(positions, kind="stable")
+    sorted_pos = positions[order]
+    j = np.minimum(np.searchsorted(sorted_pos, data["pos"]), n - 1)
+    site = order[j]
+    keep = np.isfinite(post) & (sorted_pos[j] == data["pos"])
+    native = data["is_native"][data["row"]].astype(bool)
+    call = p_site[site] * post
+
+    def per_site(mask: NDArray[np.bool_], weights: Optional[NDArray[np.float64]] = None) -> NDArray[np.float64]:
+        w = None if weights is None else weights[mask]
+        return np.bincount(site[mask], weights=w, minlength=n).astype(np.float64)
+
+    nat, ctl = keep & native, keep & ~native
+    n_nat, n_ctl = per_site(nat), per_site(ctl)
+    n_mod = per_site(nat & (call > mod_threshold))
+    has = n_nat > 0
+    out["mod_ratio"][has] = n_mod[has] / n_nat[has]
+    # Beta posterior on the binary calls, as in the DTW / HMM aggregation
+    out["ci_low"][has] = beta_dist.ppf(0.025, 1.0 + n_mod[has], 1.0 + n_nat[has] - n_mod[has])
+    out["ci_high"][has] = beta_dist.ppf(0.975, 1.0 + n_mod[has], 1.0 + n_nat[has] - n_mod[has])
+    out["mean_p_mod"][has] = per_site(nat, call)[has] / n_nat[has]
+    both = has & (n_ctl > 0)
+    out["effect_size"][both] = out["mean_p_mod"][both] - per_site(ctl, call)[both] / n_ctl[both]
+    return out
+
+
 def finalise_run(
-    raw_paths: Sequence[tuple[str, Path, Optional[Path]]],
+    raw_paths: Sequence[tuple[str, Path, Path]],
     output_dir: Path,
     *,
     write_bam: bool,
     native_bam: Path,
     ivt_bam: Path,
     bam_header_dict: Optional[dict],
+    mod_threshold: float = 0.9,
     threads: int = 1,
 ) -> tuple[list[tuple[str, Path, Optional[Path]]], int, int]:
     """Calibrate across all contigs and write the final per-contig slices.
@@ -171,10 +239,12 @@ def finalise_run(
     Parameters
     ----------
     raw_paths
-        ``(contig, raw_tsv, reads_npz_or_None)`` for every completed contig.
+        ``(contig, raw_tsv, reads_npz)`` for every completed contig.
     output_dir
         Run output directory (``calibration.json`` is written here; slices
         go next to the raw files).
+    mod_threshold
+        Read-call threshold of ``mod_ratio`` (as in the DTW / HMM model).
 
     Returns
     -------
@@ -210,15 +280,21 @@ def finalise_run(
         sl = slice(offset, offset + n)
         offset += n
         p_site = out["p_site"][sl]
+        pvalue, padj = out["pvalue"][sl], out["padj"][sl]
+        calls = read_call_summaries(reads, cols["position"], p_site, mod_threshold)
+        stoichiometry = p_site * cols["pi_sm"]
         final = raw.with_name(raw.name[: -len(RAW_SUFFIX)] + ".tsv")
         tmp = final.with_suffix(final.suffix + ".tmp")
         with tmp.open("w", newline="") as fh:
             writer = csv.writer(fh, delimiter="\t")
             for i in range(n):
                 row = list(legacy[i])
-                dtw_hmm_p, dtw_hmm_padj = row[_PVALUE_COL], row[_PADJ_COL]
-                row[_PVALUE_COL] = f"{out['pvalue'][sl][i]:.6e}"
-                row[_PADJ_COL] = f"{out['padj'][sl][i]:.6e}"
+                dtw_hmm_p, dtw_hmm_padj = row[_COL["pvalue"]], row[_COL["padj"]]
+                row[_COL["pvalue"]] = f"{pvalue[i]:.6e}"
+                row[_COL["padj"]] = f"{padj[i]:.6e}"
+                for name in ("mod_ratio", "ci_low", "ci_high", "effect_size", "mean_p_mod"):
+                    row[_COL[name]] = _fmt(calls[name][i], ".6f")
+                row[_COL["stoichiometry"]] = _fmt(stoichiometry[i], ".6f")
                 writer.writerow(row + [
                     _fmt(cols["pi_sm"][i], ".6f"),
                     _fmt(cols["llr_sm"][i], ".6g"),
@@ -234,9 +310,9 @@ def finalise_run(
                     str(int(cols["n_sm_ivt"][i])),
                 ])
         os.replace(tmp, final)
-        n_sig += int((out["padj"][sl] < 0.05).sum())
+        n_sig += int((padj < 0.05).sum())
         bam_path: Optional[Path] = None
-        if write_bam and reads is not None and bam_header_dict is not None:
+        if write_bam and bam_header_dict is not None:
             bam_path = raw.with_name(raw.name[: -len(RAW_SUFFIX)] + ".bam")
             p_by_pos = {int(p): float(v) for p, v in zip(cols["position"], p_site)}
             bam_jobs.append((contig, reads, p_by_pos, native_bam, ivt_bam, bam_header_dict, bam_path))
@@ -278,13 +354,13 @@ def _write_contig_bam(
     return flush_read_calls_to_bam(contig, read_positions, native_bam, ivt_bam, header, out_path)
 
 
-def completed_raw(per_contig_dir: Path, safe_name: str, write_bam: bool) -> Optional[tuple[Path, Optional[Path]]]:
+def completed_raw(per_contig_dir: Path, safe_name: str) -> Optional[tuple[Path, Path]]:
     """Raw files of a finished contig, or ``None`` if it must be (re)computed."""
     raw = per_contig_dir / f"{safe_name}{RAW_SUFFIX}"
     reads = per_contig_dir / f"{safe_name}{READS_SUFFIX}"
-    if not raw.exists() or (write_bam and not reads.exists()):
+    if not raw.exists() or not reads.exists():
         return None
-    return raw, (reads if write_bam else None)
+    return raw, reads
 
 
 def count_raw_sites(raw: Path) -> int:
