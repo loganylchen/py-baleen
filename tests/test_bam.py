@@ -53,6 +53,7 @@ from baleen.eventalign._bam import (
     filter_contigs,
     get_contig_stats,
     iter_contig_bams,
+    select_contig_reads,
     split_bam_contig,
     validate_bam,
 )
@@ -378,6 +379,33 @@ class TestSplitBamContig:
             reads = list(out.fetch("ctg1"))
             assert len(reads) == 1
             assert reads[0].mapping_quality == 30
+
+
+class TestSelectContigReads:
+    def test_matches_split_bam_contig_with_subsample(self, tmp_path: Path):
+        reads = [(i, "ACGTACGTAC", 60 if i % 7 else 3, 256 if i % 11 == 0 else 0) for i in range(60)]
+        bam = create_test_bam(tmp_path, {"ctg1": reads}, [("ctg1", 200)])
+        allowed = {f"ctg1_read_{i}" for i in range(60) if i % 5}
+        kwargs = dict(primary_only=True, min_mapq=10, max_reads=20, allowed_reads=allowed)
+        selected, header = select_contig_reads(bam, "ctg1", **kwargs)
+        out_bam = split_bam_contig(bam, "ctg1", tmp_path / "split", **kwargs)
+        with pysam.AlignmentFile(str(out_bam), "rb") as out:
+            written = [r.query_name for r in out.fetch("ctg1")]
+        assert [r.query_name for r in selected] == written
+        assert len(written) == 20
+        assert all(name in allowed for name in written)
+        assert header["SQ"][0]["SN"] == "ctg1"
+
+    def test_reads_usable_after_file_closed(self, tmp_path: Path):
+        bam = create_test_bam(tmp_path, {"ctg1": [(5, "ACGTACGTAC")]}, [("ctg1", 100)])
+        selected, _ = select_contig_reads(bam, "ctg1")
+        assert selected[0].reference_name == "ctg1"
+        assert selected[0].get_aligned_pairs(matches_only=True)[0] == (0, 5)
+
+    def test_missing_contig_raises(self, tmp_path: Path):
+        bam = create_test_bam(tmp_path, {"ctg1": [(0, "ACGTACGTAC")]}, [("ctg1", 100)])
+        with pytest.raises(ValueError, match="not found"):
+            select_contig_reads(bam, "nope")
 
 
 class TestIterContigBams:

@@ -159,6 +159,11 @@ def _validate_resume_compatibility(
         ) from exc
 
     mismatches: list[str] = []
+    if prior.get("schema_version") != current.get("schema_version"):
+        mismatches.append(
+            f"  schema_version: prior={prior.get('schema_version')!r} "
+            f"now={current.get('schema_version')!r}"
+        )
     for section in ("inputs", "params"):
         prior_section = prior.get(section, {}) or {}
         curr_section = current.get(section, {}) or {}
@@ -189,10 +194,16 @@ def _scan_completed_contigs(
     A contig is "completed" iff its ``<safe_name>.tsv`` (and, when
     ``write_bam=True``, ``<safe_name>.bam``) is present.  Atomic
     rename in the worker guarantees these files are fully written.
-    Counts are recovered by parsing the TSV.
+    Counts are recovered by parsing the TSV.  Per-contig slices are
+    written without a header (``merge_contig_tsvs`` adds it), so columns
+    are located by their position in ``_TSV_COLUMNS``; a header row, if
+    present, is skipped.
     """
     import csv as _csv
 
+    from baleen.eventalign._aggregation import _TSV_COLUMNS
+
+    padj_col = _TSV_COLUMNS.index("padj")
     completed: dict[str, ContigSummary] = {}
     for contig in passed_contigs:
         safe = _sanitize_contig_filename(contig)
@@ -207,16 +218,18 @@ def _scan_completed_contigs(
         n_significant = 0
         try:
             with tsv.open(newline="") as fh:
-                reader = _csv.DictReader(fh, delimiter="\t")
+                reader = _csv.reader(fh, delimiter="\t")
                 for row in reader:
+                    # Compare the whole row: a contig may itself be named "contig".
+                    if not row or row == _TSV_COLUMNS:
+                        continue
                     n_sites += 1
-                    padj_str = row.get("padj")
-                    if padj_str is None:
+                    if len(row) <= padj_col:
                         continue
                     try:
-                        if float(padj_str) < 0.05:
+                        if float(row[padj_col]) < 0.05:
                             n_significant += 1
-                    except (TypeError, ValueError):
+                    except ValueError:
                         pass
         except OSError:
             # Treat unreadable slice as "not done"; worker will redo it.
@@ -487,6 +500,65 @@ def _cleanup_paths(paths: list[Path]) -> None:
             path.unlink()
 
 
+def _run_chunked_dtw(
+    signal_lists: list[list[NDArray[np.float32]]],
+    *,
+    use_cuda: Optional[bool],
+    num_cuda_streams: int,
+    cuda_device: int,
+    gpu_memory_bytes: Optional[int],
+    num_workers: int,
+) -> list[NDArray[np.float64]]:
+    """Pairwise DTW for many positions, batched to fit the GPU.
+
+    Positions are greedily packed into chunks whose estimated GPU memory
+    stays below 80% of the device memory divided among ``num_workers``
+    workers sharing it; each chunk is one multi-position DTW call.
+
+    Parameters
+    ----------
+    signal_lists : list of list of numpy.ndarray
+        ``signal_lists[p][r]`` is the 1-D signal of read ``r`` at position
+        ``p`` (native reads first, as everywhere in the pipeline).
+
+    Returns
+    -------
+    list of numpy.ndarray
+        One symmetric ``(n_p, n_p)`` distance matrix per position, in input
+        order.
+    """
+    if not signal_lists:
+        return []
+    total_gpu = gpu_memory_bytes if gpu_memory_bytes is not None else _get_gpu_memory()
+    chunk_mem_limit = int(total_gpu * 0.8 / max(num_workers, 1))
+
+    # Greedy bin-packing by estimated GPU memory
+    chunks: list[list[int]] = []
+    current_chunk: list[int] = []
+    current_estimate = 0
+    for i, sigs in enumerate(signal_lists):
+        pos_estimate = _cuda_dtw.estimate_gpu_memory([sigs])
+        if current_chunk and current_estimate + pos_estimate > chunk_mem_limit:
+            chunks.append(current_chunk)
+            current_chunk = [i]
+            current_estimate = pos_estimate
+        else:
+            current_chunk.append(i)
+            current_estimate += pos_estimate
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    matrices: list[NDArray[np.float64]] = []
+    for chunk_indices in chunks:
+        matrices.extend(_cuda_dtw.dtw_multi_position_pairwise(
+            [signal_lists[i] for i in chunk_indices],
+            use_cuda=use_cuda,
+            num_streams=num_cuda_streams,
+            device_id=cuda_device,
+        ))
+    return matrices
+
+
 def _process_contig(
     contig: str,
     contig_idx: int,
@@ -688,44 +760,16 @@ def _process_contig(
 
     # Phase 2: Chunked DTW (split positions into GPU-memory-sized batches)
     if position_data:
-        all_signal_lists = [d[4] for d in position_data]
-        all_matrices: list[NDArray[np.float64]] = []
-
-        total_gpu = gpu_memory_bytes if gpu_memory_bytes is not None else _get_gpu_memory()
-        chunk_mem_limit = int(total_gpu * 0.8 / max(num_workers, 1))
-
-        # Greedy bin-packing by estimated GPU memory
-        chunks: list[list[int]] = []
-        current_chunk: list[int] = []
-        current_estimate = 0
-
-        for i, sigs in enumerate(all_signal_lists):
-            pos_estimate = _cuda_dtw.estimate_gpu_memory([sigs])
-            if current_chunk and current_estimate + pos_estimate > chunk_mem_limit:
-                chunks.append(current_chunk)
-                current_chunk = [i]
-                current_estimate = pos_estimate
-            else:
-                current_chunk.append(i)
-                current_estimate += pos_estimate
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        pbar.set_postfix_str(f"DTW {len(position_data)} pos in {len(chunks)} chunk(s)")
+        pbar.set_postfix_str(f"DTW {len(position_data)} pos")
         pbar.refresh()
-
-        for chunk_idx, chunk_indices in enumerate(chunks):
-            chunk_signals = [all_signal_lists[i] for i in chunk_indices]
-            estimated_bytes = _cuda_dtw.estimate_gpu_memory(chunk_signals)
-
-            chunk_matrices = _cuda_dtw.dtw_multi_position_pairwise(
-                chunk_signals,
-                use_cuda=use_cuda,
-                num_streams=num_cuda_streams,
-                device_id=cuda_device,
-            )
-
-            all_matrices.extend(chunk_matrices)
+        all_matrices = _run_chunked_dtw(
+            [d[4] for d in position_data],
+            use_cuda=use_cuda,
+            num_cuda_streams=num_cuda_streams,
+            cuda_device=cuda_device,
+            gpu_memory_bytes=gpu_memory_bytes,
+            num_workers=num_workers,
+        )
 
         # Phase 3: Package results
         for (pos, kmer, nat_names, ivt_names, _sigs), matrix in zip(position_data, all_matrices):
