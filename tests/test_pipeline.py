@@ -493,3 +493,41 @@ class TestSaveLoadResults:
             matrix,
         )
         assert loaded_meta.f5c_version == "1.6"
+
+
+class TestAvailableCpus:
+    def _cgroup(self, tmp_path: Path, proc: str) -> tuple[str, str]:
+        pc = tmp_path / "proc_cgroup"
+        pc.write_text(proc)
+        return str(pc), str(tmp_path / "cg")
+
+    def test_v2_quota_on_own_cgroup(self, tmp_path: Path) -> None:
+        pc, root = self._cgroup(tmp_path, "0::/system.slice/job.service\n")
+        leaf = Path(root) / "system.slice" / "job.service"
+        leaf.mkdir(parents=True)
+        (Path(root) / "cpu.max").write_text("max 100000\n")
+        (leaf / "cpu.max").write_text("300000 100000\n")
+        assert pipeline_mod._available_cpus(pc, root) <= 3
+
+    def test_v2_quota_on_ancestor(self, tmp_path: Path) -> None:
+        pc, root = self._cgroup(tmp_path, "0::/a/b/c\n")
+        (Path(root) / "a" / "b" / "c").mkdir(parents=True)
+        (Path(root) / "a" / "cpu.max").write_text("200000 100000\n")
+        (Path(root) / "a" / "b" / "c" / "cpu.max").write_text("max 100000\n")
+        assert pipeline_mod._available_cpus(pc, root) <= 2
+
+    def test_v1(self, tmp_path: Path) -> None:
+        pc, root = self._cgroup(tmp_path, "4:cpu,cpuacct:/docker/abc\n2:memory:/docker/abc\n")
+        d = Path(root) / "cpu,cpuacct" / "docker" / "abc"
+        d.mkdir(parents=True)
+        (d / "cpu.cfs_quota_us").write_text("150000\n")
+        (d / "cpu.cfs_period_us").write_text("100000\n")
+        assert pipeline_mod._available_cpus(pc, root) == 1
+
+    def test_no_quota(self, tmp_path: Path) -> None:
+        pc, root = self._cgroup(tmp_path, "0::/\n")
+        Path(root).mkdir()
+        (Path(root) / "cpu.max").write_text("max 100000\n")
+        n = pipeline_mod._available_cpus(pc, root)
+        assert n >= 1
+        assert pipeline_mod._available_cpus(str(tmp_path / "missing"), str(tmp_path / "missing")) == n
