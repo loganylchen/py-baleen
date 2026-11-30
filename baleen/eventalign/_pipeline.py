@@ -105,6 +105,7 @@ def _compute_resume_fingerprint(
     signal_backend: str = "f5c",
     chemistry: Optional[str] = None,
     backend_version: Optional[str] = None,
+    read_model: str = "dtw-hmm",
 ) -> dict:
     """Build a JSON-serializable dict capturing everything that would
     invalidate a partial run.
@@ -139,8 +140,16 @@ def _compute_resume_fingerprint(
             "signal_backend": str(signal_backend),
             "chemistry": chemistry,
             "backend_version": backend_version,
+            "read_model": str(read_model),
+            "model_version": _integrated_model_version() if read_model == "integrated" else None,
         },
     }
+
+
+def _integrated_model_version() -> str:
+    from baleen.eventalign._integrated import MODEL_VERSION
+
+    return MODEL_VERSION
 
 
 def _validate_resume_compatibility(
@@ -255,6 +264,28 @@ def _scan_completed_contigs(
     return completed
 
 
+def _scan_completed_raw(
+    per_contig_dir: Path,
+    passed_contigs: list[str],
+    write_bam: bool,
+) -> dict[str, "ContigSummary"]:
+    """Like :func:`_scan_completed_contigs` for the integrated read model,
+    whose per-contig unit is the raw TSV (+ per-read file)."""
+    from baleen.eventalign._integrated import completed_raw, count_raw_sites
+
+    out: dict[str, ContigSummary] = {}
+    for contig in passed_contigs:
+        found = completed_raw(per_contig_dir, _sanitize_contig_filename(contig), write_bam)
+        if found is None:
+            continue
+        raw, reads = found
+        out[contig] = ContigSummary(
+            contig_name=contig, n_sites=count_raw_sites(raw), n_positions=0,
+            n_significant=0, tsv_path=raw, bam_path=None, reads_path=reads,
+        )
+    return out
+
+
 def _write_resume_fingerprint(per_contig_dir: Path, current: dict) -> None:
     """Persist the fingerprint atomically (tmp + rename)."""
     import json as _json
@@ -328,6 +359,7 @@ class ContigSummary:
     n_significant: int
     tsv_path: Path
     bam_path: Optional[Path] = None
+    reads_path: Optional[Path] = None
 
 
 class _SerializedPayload(TypedDict):
@@ -1019,6 +1051,7 @@ def _process_contig_streaming(
     signal_backend: str = "f5c",
     chemistry: Optional[str] = None,
     align_threads: int = 1,
+    read_model: str = "dtw-hmm",
 ) -> ContigSummary:
     """Process a single contig end-to-end and flush its outputs to disk.
 
@@ -1095,6 +1128,7 @@ def _process_contig_streaming(
         signal_backend=signal_backend,
         chemistry=chemistry,
         align_threads=align_threads,
+        collect_features=(read_model == "integrated"),
     )
 
     # Stage 2: HMM smoothing
@@ -1135,6 +1169,27 @@ def _process_contig_streaming(
 
     # Stage 4: Streaming flush of per-contig outputs
     per_contig_dir.mkdir(parents=True, exist_ok=True)
+
+    if read_model == "integrated":
+        # Raw files only: the run-level calibration (finalise_run) writes the
+        # final TSV / BAM slices once every contig is done.
+        from baleen.eventalign._integrated import write_raw_outputs
+
+        sm_t0 = time.perf_counter()
+        raw_path, reads_path = write_raw_outputs(
+            contig_result, sites, per_contig_dir, safe_name, write_reads=write_bam,
+        )
+        logger.info(
+            "  [Contig %s] single-molecule model done (%s)",
+            contig_name, _fmt_elapsed(time.perf_counter() - sm_t0),
+        )
+        n_positions = len(cmr.position_stats)
+        n_sites = len(sites)
+        del cmr, sites, contig_result
+        return ContigSummary(
+            contig_name=contig_name, n_sites=n_sites, n_positions=n_positions,
+            n_significant=0, tsv_path=raw_path, bam_path=None, reads_path=reads_path,
+        )
 
     tsv_path = per_contig_dir / f"{safe_name}.tsv"
     tsv_tmp = tsv_path.with_suffix(tsv_path.suffix + ".tmp")
@@ -1495,6 +1550,7 @@ def run_pipeline_streaming(
     signal_backend: str = "f5c",
     chemistry: str = "auto",
     align_threads: Optional[int] = None,
+    read_model: str = "dtw-hmm",
 ) -> tuple[dict[str, Any], PipelineMetadata]:
     """Memory-efficient streaming pipeline: DTW → HMM → aggregation per contig.
 
@@ -1537,6 +1593,13 @@ def run_pipeline_streaming(
     align_threads
         Threads per worker for the krill aligner.  Default: the CPUs
         available to this process divided by ``threads``.
+    read_model
+        ``"dtw-hmm"`` (default): the DTW / kNN / HMM per-read probabilities
+        and the Fisher site test.  ``"integrated"`` (RNA002 only): adds the
+        single-molecule model (signal level + denoised DTW + base calling)
+        and the calibrated combined site test (extra TSV columns); read
+        calls in the BAM become P(site) x P(read | site).  ``"auto"``:
+        integrated for RNA002, dtw-hmm otherwise.
 
     Returns
     -------
@@ -1585,6 +1648,8 @@ def run_pipeline_streaming(
         raise ValueError(f"signal_backend must be 'krill' or 'f5c', got {signal_backend!r}")
     if chemistry not in ("auto", "rna002", "rna004"):
         raise ValueError(f"chemistry must be 'auto', 'rna002' or 'rna004', got {chemistry!r}")
+    if read_model not in ("auto", "integrated", "dtw-hmm"):
+        raise ValueError(f"read_model must be 'auto', 'integrated' or 'dtw-hmm', got {read_model!r}")
     if signal_backend == "krill":
         if kmer_model is not None:
             raise ValueError("kmer_model is an f5c option; use signal_backend='f5c' to set it")
@@ -1660,6 +1725,14 @@ def run_pipeline_streaming(
     else:
         resolved_chemistry = chemistry
     chemistry = resolved_chemistry
+    if read_model == "auto":
+        read_model = "integrated" if chemistry == "rna002" else "dtw-hmm"
+    elif read_model == "integrated" and chemistry != "rna002":
+        raise ValueError(
+            f"read_model='integrated' is validated for RNA002 only (chemistry={chemistry!r}); "
+            "use read_model='dtw-hmm'"
+        )
+    logger.info("[Step 2/5] Read model: %s", read_model)
     pore_given = any(a == "--pore" or a.startswith("--pore=") for a in (extra_f5c_args or []))
     if signal_backend == "f5c" and chemistry == "rna004" and not pore_given:
         # f5c's default pore model is r9 (RNA002 with --rna).
@@ -1827,14 +1900,18 @@ def run_pipeline_streaming(
         signal_backend=signal_backend,
         chemistry=chemistry,
         backend_version=backend_version,
+        read_model=read_model,
     )
     resumed_summaries: list[ContigSummary] = []
     if resume:
         if has_prior_fingerprint:
             _validate_resume_compatibility(per_contig_dir, fingerprint)
-            resumed_map = _scan_completed_contigs(
-                per_contig_dir, passed_contigs, write_bam,
-            )
+            if read_model == "integrated":
+                resumed_map = _scan_completed_raw(per_contig_dir, passed_contigs, write_bam)
+            else:
+                resumed_map = _scan_completed_contigs(
+                    per_contig_dir, passed_contigs, write_bam,
+                )
             resumed_summaries = list(resumed_map.values())
             if resumed_summaries:
                 logger.info(
@@ -1948,6 +2025,7 @@ def run_pipeline_streaming(
             signal_backend=signal_backend,
             chemistry=chemistry,
             align_threads=align_threads,
+            read_model=read_model,
         )
 
         if not passed_contigs:
@@ -2022,20 +2100,40 @@ def run_pipeline_streaming(
     # ---- Final merge step ----
     sorted_summaries = sorted(summaries, key=lambda s: s.contig_name)
 
-    merge_contig_tsvs(
-        [s.tsv_path for s in sorted_summaries],
-        site_tsv_path,
-    )
+    if read_model == "integrated":
+        # Run-level calibration, then the final per-contig slices.
+        from baleen.eventalign._integrated import FINAL_COLUMNS, finalise_run
+
+        fin_t0 = time.perf_counter()
+        final_slices, _, n_sig_integrated = finalise_run(
+            [(s.contig_name, s.tsv_path, s.reads_path) for s in sorted_summaries],
+            output_dir_path,
+            write_bam=write_bam, native_bam=native_bam, ivt_bam=ivt_bam,
+            bam_header_dict=bam_header_dict, threads=threads,
+        )
+        logger.info("  Finalised %d contigs (%s)", len(final_slices),
+                    _fmt_elapsed(time.perf_counter() - fin_t0))
+        tsv_inputs = [tsv for _c, tsv, _b in final_slices]
+        bam_inputs = [bam for _c, _t, bam in final_slices if bam is not None]
+        tsv_columns: Optional[list[str]] = FINAL_COLUMNS
+    else:
+        tsv_inputs = [s.tsv_path for s in sorted_summaries]
+        bam_inputs = [s.bam_path for s in sorted_summaries if s.bam_path is not None]
+        tsv_columns = None
+
+    merge_contig_tsvs(tsv_inputs, site_tsv_path, columns=tsv_columns)
 
     if write_bam:
-        bam_inputs = [s.bam_path for s in sorted_summaries if s.bam_path is not None]
         if bam_inputs:
             merge_contig_bams(bam_inputs, final_bam_path, threads=max(threads, 1))
         else:
             final_bam_path = None
 
     n_total_sites = sum(s.n_sites for s in sorted_summaries)
-    n_significant = sum(s.n_significant for s in sorted_summaries)
+    if read_model == "integrated":
+        n_significant = n_sig_integrated
+    else:
+        n_significant = sum(s.n_significant for s in sorted_summaries)
     total_positions = sum(s.n_positions for s in sorted_summaries)
 
     if not keep_intermediate:

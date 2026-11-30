@@ -57,6 +57,7 @@ def sample_args_run():
         signal_backend="krill",
         chemistry="auto",
         align_threads=None,
+        read_model="dtw-hmm",
     )
     return args
 
@@ -168,6 +169,7 @@ class TestAddRunArgs:
         assert args.signal_backend == "f5c"  # default
         assert args.chemistry == "auto"  # default
         assert args.align_threads is None
+        assert args.read_model == "dtw-hmm"  # default
         assert args.min_depth == 15  # default
         assert args.depth_mode == "read_count"  # default
         assert args.cuda is None
@@ -273,6 +275,7 @@ class TestCmdRun:
         assert call_kwargs["signal_backend"] == "krill"
         assert call_kwargs["chemistry"] == "auto"
         assert call_kwargs["align_threads"] is None
+        assert call_kwargs["read_model"] == "dtw-hmm"
 
     @patch("baleen.cli.run_pipeline_streaming")
     @patch("baleen.cli._validate_input_files")

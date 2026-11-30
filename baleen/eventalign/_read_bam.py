@@ -86,9 +86,6 @@ def flush_contig_to_bam(
     Path
         The written per-contig BAM path.
     """
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
     contig = cmr.contig
 
     # Build read_positions for just this one contig.
@@ -102,6 +99,35 @@ def flush_contig_to_bam(
             p = float(ps.p_mod_hmm[ps.n_native + j])
             if not math.isnan(p):
                 read_positions[name].append((contig, pos, p, False))
+    return flush_read_calls_to_bam(contig, read_positions, native_bam, ivt_bam, header, out_path)
+
+
+def flush_read_calls_to_bam(
+    contig: str,
+    read_positions: dict[str, list[tuple[str, int, float, bool]]],
+    native_bam: PathLike,
+    ivt_bam: PathLike,
+    header: pysam.AlignmentHeader,
+    out_path: PathLike,
+) -> Path:
+    """Write per-read modification probabilities of one contig as MM/ML tags.
+
+    Parameters
+    ----------
+    contig
+        Contig whose reads are copied from the input BAMs.
+    read_positions
+        ``read name -> [(contig, 1-based position, probability, is_native), ...]``.
+    native_bam, ivt_bam, header, out_path
+        As for :func:`flush_contig_to_bam`.
+
+    Returns
+    -------
+    Path
+        The written, coordinate-sorted per-contig BAM.
+    """
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
 
     # Write to an unsorted intermediate (native then IVT reads
     # interleave by coordinate), then sort by position before flushing
