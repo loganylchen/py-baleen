@@ -339,7 +339,6 @@ def _scan_completed_contigs(
 def _scan_completed_raw(
     per_contig_dir: Path,
     passed_contigs: list[str],
-    write_bam: bool,
 ) -> dict[str, "ContigSummary"]:
     """Like :func:`_scan_completed_contigs` for the integrated read model,
     whose per-contig unit is the raw TSV (+ per-read file)."""
@@ -347,7 +346,7 @@ def _scan_completed_raw(
 
     out: dict[str, ContigSummary] = {}
     for contig in passed_contigs:
-        found = completed_raw(per_contig_dir, _sanitize_contig_filename(contig), write_bam)
+        found = completed_raw(per_contig_dir, _sanitize_contig_filename(contig))
         if found is None:
             continue
         raw, reads = found
@@ -1249,7 +1248,7 @@ def _process_contig_streaming(
 
         sm_t0 = time.perf_counter()
         raw_path, reads_path = write_raw_outputs(
-            contig_result, sites, per_contig_dir, safe_name, write_reads=write_bam,
+            contig_result, sites, per_contig_dir, safe_name,
         )
         logger.info(
             "  [Contig %s] single-molecule model done (%s)",
@@ -1669,11 +1668,12 @@ def run_pipeline_streaming(
         ``"dtw-hmm"`` (default): the DTW / kNN / HMM per-read probabilities
         and the Fisher site test.  ``"integrated"`` (RNA002 only): adds the
         single-molecule model (signal level + denoised DTW + base calling)
-        and the calibrated combined site test, which becomes ``pvalue`` /
-        ``padj`` in the site TSV (the Fisher test moves to
-        ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; more columns are added); read
-        calls in the BAM become P(site) x P(read | site).  ``"auto"``:
-        integrated for RNA002, dtw-hmm otherwise.
+        and the calibrated combined site test.  Read calls in the BAM
+        become P(site) x P(read | site) and every column of the site TSV
+        comes from this model (the Fisher test is kept as
+        ``pvalue_dtw_hmm`` / ``padj_dtw_hmm``; more columns are added; see
+        :mod:`baleen.eventalign._integrated`).  ``"auto"``: integrated for
+        RNA002, dtw-hmm otherwise.
 
     Returns
     -------
@@ -1977,7 +1977,7 @@ def run_pipeline_streaming(
         if has_prior_fingerprint:
             _validate_resume_compatibility(per_contig_dir, fingerprint)
             if read_model == "integrated":
-                resumed_map = _scan_completed_raw(per_contig_dir, passed_contigs, write_bam)
+                resumed_map = _scan_completed_raw(per_contig_dir, passed_contigs)
             else:
                 resumed_map = _scan_completed_contigs(
                     per_contig_dir, passed_contigs, write_bam,
@@ -2179,7 +2179,7 @@ def run_pipeline_streaming(
             [(s.contig_name, s.tsv_path, s.reads_path) for s in sorted_summaries],
             output_dir_path,
             write_bam=write_bam, native_bam=native_bam, ivt_bam=ivt_bam,
-            bam_header_dict=bam_header_dict, threads=threads,
+            bam_header_dict=bam_header_dict, mod_threshold=mod_threshold, threads=threads,
         )
         logger.info("  Finalised %d contigs (%s)", len(final_slices),
                     _fmt_elapsed(time.perf_counter() - fin_t0))

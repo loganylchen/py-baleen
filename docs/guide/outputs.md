@@ -45,6 +45,37 @@ df = pd.read_csv("results/site_results.tsv", sep="\t")
 sig = df[(df.padj < 0.05) & (df.effect_size > 0)]
 ```
 
+### With `--read-model integrated` { #site_results-integrated }
+
+The integrated read model (RNA002) gives every read a call
+`P(site modified) × P(read modified | site modified)` — the value written to the
+BAM — and all site columns are computed from that model instead of the DTW/HMM
+one. The 13 columns above keep their names and order:
+
+| Column | Meaning with the integrated model |
+|--------|-----------------------------------|
+| `pvalue`, `padj` | Calibrated combined site test (single-molecule posterior + signal + DTW + base-calling error); Benjamini-Hochberg over all sites of the run. |
+| `mod_ratio`, `ci_low`, `ci_high` | Fraction of native reads whose call exceeds `--mod-threshold`, with the 95% Beta interval. |
+| `mean_p_mod` | Mean call of the native reads. |
+| `effect_size` | Mean call of the native reads minus mean call of the IVT reads. |
+| `stoichiometry` | `p_site_sm × pi_sm`: the expected fraction of modified native reads. |
+| `n_native`, `n_ivt` | Unchanged: reads with signal at the position. |
+
+`mod_ratio` … `stoichiometry` are `nan` at positions where the model could not
+be fitted (fewer than 5 usable native or IVT reads). Twelve columns follow:
+
+| Column | Description |
+|--------|-------------|
+| `pi_sm` | Mixture proportion: fraction of modified native reads *if* the site is modified. Not meaningful on its own at unmodified sites. |
+| `llr_sm` | Log-likelihood ratio of the two-component model against "no modified reads". |
+| `p_site_sm` | P(site modified), from `llr_sm` against the run's empirical null. |
+| `z_meanpost`, `z_feat`, `z_dtw`, `z_err` | The four components of the combined test (posterior difference, signal-level distance, DTW distance, base-calling errors). |
+| `z_combined` | Their combination (before calibration against the run's null). |
+| `pvalue_dtw_hmm`, `padj_dtw_hmm` | The Fisher test of the DTW/HMM model, for reference. |
+| `n_sm_native`, `n_sm_ivt` | Reads used by the single-molecule model. |
+
+The calibration constants of the run are saved as `calibration.json`.
+
 ## `read_results.bam` { #read_results-bam }
 
 A standard **mod-BAM**: the original alignments copied through with per-read

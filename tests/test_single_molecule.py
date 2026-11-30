@@ -226,15 +226,26 @@ class TestIntegratedPipeline:
         assert len(rows) == outputs["n_total_sites"] > 0
         scored = [r for r in rows if r["llr_sm"] != "nan"]
         assert scored and all(0.0 <= float(r["p_site_sm"]) <= 1.0 for r in scored)
-        # pvalue / padj are the combined test; the Fisher test keeps its own columns
-        assert "pvalue_combined" not in header and header.count("padj") == 1
+        # every site column comes from the integrated model; only the Fisher test is kept aside
+        assert "pvalue_combined" not in header and "stoichiometry_sm" not in header
         assert all(0.0 <= float(r["padj"]) <= 1.0 for r in rows)
         assert all(0.0 <= float(r["padj_dtw_hmm"]) <= 1.0 for r in rows)
         raw_dir = out_dir / "per_contig"
         raw_rows = [l.split("\t") for f in sorted(raw_dir.glob("*.raw.tsv")) for l in f.read_text().splitlines()[1:]]
         fisher = {(r[0], r[1]): (r[_TSV_COLUMNS.index("pvalue")], r[_TSV_COLUMNS.index("padj")]) for r in raw_rows}
         assert {(r["contig"], r["position"]): (r["pvalue_dtw_hmm"], r["padj_dtw_hmm"]) for r in rows} == fisher
-        assert meta is not None and outputs["n_significant"] == sum(float(r["padj"]) < 0.05 for r in rows)
+        assert outputs["n_significant"] == sum(float(r["padj"]) < 0.05 for r in rows)
+        for r in scored:
+            assert float(r["stoichiometry"]) == pytest.approx(float(r["p_site_sm"]) * float(r["pi_sm"]), abs=2e-6)
+            assert 0.0 <= float(r["mean_p_mod"]) <= float(r["p_site_sm"]) + 1e-6
+            assert 0.0 <= float(r["ci_low"]) <= float(r["ci_high"]) <= 1.0 and 0.0 <= float(r["mod_ratio"]) <= 1.0
+        unscored = [r for r in rows if r["llr_sm"] == "nan"]
+        assert all(r[c] == "nan" for r in unscored for c in ("mod_ratio", "ci_low", "mean_p_mod", "stoichiometry"))
+        # the site table does not depend on whether the read BAM is written
+        no_bam = tmp_path / "out_nobam"
+        _pipeline.run_pipeline_streaming(*args, **{**kwargs, "output_dir": no_bam, "write_bam": False})
+        assert (no_bam / "site_results.tsv").read_text() == (out_dir / "site_results.tsv").read_text()
+        assert not (no_bam / "read_results.bam").exists()
         cal = json.loads((out_dir / "calibration.json").read_text())
         assert cal["mode"] == "fallback" and cal["model_version"] == "sm-1"  # tiny run
         with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
@@ -261,7 +272,38 @@ def test_raw_outputs_for_contig_without_positions(tmp_path) -> None:
     from baleen.eventalign._pipeline import ContigResult
 
     empty = ContigResult(contig="c", native_depth=1.0, ivt_depth=1.0, positions={})
-    raw, reads = write_raw_outputs(empty, [], tmp_path, "c", write_reads=True)
+    raw, reads = write_raw_outputs(empty, [], tmp_path, "c")
     assert raw.read_text().strip().split("\t") == RAW_COLUMNS
     assert count_raw_sites(raw) == 0
-    assert completed_raw(tmp_path, "c", write_bam=True) == (raw, reads)
+    assert completed_raw(tmp_path, "c") == (raw, reads)
+    reads.unlink()  # both files are needed to finalise
+    assert completed_raw(tmp_path, "c") is None
+
+
+def test_read_call_summaries(tmp_path) -> None:
+    from scipy.stats import beta
+
+    from baleen.eventalign._integrated import read_call_summaries
+
+    # reads 0-3 native, 4-5 control; site 10 scored for all, site 12 for natives only, site 11 for none
+    npz = tmp_path / "c.reads.npz"
+    np.savez_compressed(
+        npz,
+        read_names=np.array(list("abcdef"), dtype=object),
+        is_native=np.array([True] * 4 + [False] * 2),
+        row=np.array([0, 1, 2, 3, 4, 5, 0, 1, 2], dtype=np.int32),
+        pos=np.array([10] * 6 + [12, 12, 99], dtype=np.int32),   # 99 is not a site of the table
+        post=np.array([1.0, 0.96, 0.5, np.nan, 0.2, 0.0, 0.8, 0.4, 1.0], dtype=np.float32),
+    )
+    out = read_call_summaries(npz, np.array([12, 10, 11]), np.array([0.5, 1.0, 1.0]), mod_threshold=0.9)
+    # site 10 (index 1): calls 1, .96, .5 (NaN dropped); control .2, 0
+    assert out["mod_ratio"][1] == pytest.approx(2 / 3)
+    assert out["mean_p_mod"][1] == pytest.approx((1.0 + 0.96 + 0.5) / 3, abs=1e-6)
+    assert out["effect_size"][1] == pytest.approx((1.0 + 0.96 + 0.5) / 3 - 0.1, abs=1e-6)
+    assert out["ci_low"][1] == pytest.approx(beta.ppf(0.025, 3, 2))
+    assert out["ci_high"][1] == pytest.approx(beta.ppf(0.975, 3, 2))
+    # site 12 (index 0): the gate 0.5 scales the calls (.4, .2); no control read -> no effect size
+    assert out["mod_ratio"][0] == 0.0 and out["mean_p_mod"][0] == pytest.approx(0.3, abs=1e-6)
+    assert np.isnan(out["effect_size"][0])
+    # site 11: no scored read
+    assert all(np.isnan(out[k][2]) for k in out)
