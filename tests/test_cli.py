@@ -117,12 +117,14 @@ class TestValidateInputFiles:
         with pytest.raises(SystemExit, match="f5c options"):
             _validate_input_files(sample_args_run)
 
-    def test_missing_ivt_blow5(self, sample_args_run):
+    def test_missing_ivt_blow5(self, sample_args_run, tmp_path):
         """Test validation fails when ivt_blow5 is missing."""
-        # Create some files but not ivt_blow5
-        for attr in ["native_bam", "native_fastq", "native_blow5", "ivt_bam", "ivt_fastq", "ref"]:
-            path = Path(getattr(sample_args_run, attr))
-            path.touch()
+        # Create some files (in tmp_path, not the working directory) but not ivt_blow5
+        for attr in ["native_bam", "native_fastq", "native_blow5", "ivt_bam", "ivt_fastq", "ivt_blow5", "ref"]:
+            path = tmp_path / getattr(sample_args_run, attr)
+            if attr != "ivt_blow5":
+                path.touch()
+            setattr(sample_args_run, attr, str(path))
 
         with pytest.raises(SystemExit) as exc_info:
             _validate_input_files(sample_args_run)
