@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MODEL_VERSION = "sm-1"
+MODEL_VERSION = "sm-2"  # sm-2: site gate from the combined statistic instead of sqrt(LLR)
 # Layout of the raw per-contig files; part of the resume fingerprint, so a
 # run started with another layout is rejected before any contig is processed.
 RAW_FORMAT_VERSION = 2
@@ -261,8 +261,8 @@ def finalise_run(
     with (Path(output_dir) / CALIBRATION_FILENAME).open("w") as fh:
         json.dump({"model_version": MODEL_VERSION, **cal.to_dict()}, fh, indent=1)
     logger.info(
-        "Integrated model calibration: %s over %d scored sites (gate null %.3f±%.3f, combined null %.3f±%.3f)",
-        cal.mode, cal.n_sites, *cal.gate_null, *cal.combined_null,
+        "Integrated model calibration: %s over %d sites, %d with a mixture fit (combined null %.3f±%.3f)",
+        cal.mode, cal.n_sites, cal.n_fitted, *cal.combined_null,
     )
     c_mp, s_mp = cal.meanpost_center
 

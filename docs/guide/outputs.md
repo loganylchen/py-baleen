@@ -68,8 +68,8 @@ run in this mode, so their Fisher test is not reported. Ten columns follow:
 | Column | Description |
 |--------|-------------|
 | `pi_sm` | Mixture proportion: fraction of modified native reads *if* the site is modified. Not meaningful on its own at unmodified sites. |
-| `llr_sm` | Log-likelihood ratio of the two-component model against "no modified reads". |
-| `p_site_sm` | P(site modified), from `llr_sm` against the run's empirical null. |
+| `llr_sm` | Log-likelihood ratio of the two-component model against "no modified reads" (diagnostic; not used for the calls). |
+| `p_site_sm` | P(site modified): 1 − local false-discovery rate of the combined test (the same statistic as `pvalue`/`padj`). Every read call is this value × the read's posterior. |
 | `z_meanpost`, `z_feat`, `z_dtw`, `z_err` | The four components of the combined test (posterior difference, signal-level distance, DTW distance, base-calling errors). |
 | `z_combined` | Their combination (before calibration against the run's null). |
 | `n_sm_native`, `n_sm_ivt` | Reads used by the single-molecule model. |
