@@ -3,17 +3,22 @@
 Fitted once over all sites of a run (most sites are unmodified, which is
 what makes an empirical null possible):
 
-- **site gate**: ``t = sqrt(LLR)``; a null ``N(m, s)`` is fitted to the
-  central quantiles of ``t`` (central matching, robust to the heavy right
-  tail of modified sites); the local false-discovery rate of each site gives
-  ``P(site modified) = 1 - lfdr``.  Read calls are
-  ``P(site modified) * P(read modified | site modified)``.
 - **combined statistic**: the read-posterior difference is robustly
   standardised across sites (median / MAD) and combined with the all-read
   z-scores by Stouffer's method (correcting for the correlation between the
-  two signal tests); the result
-  is calibrated against its own empirical null (central matching) before
-  converting to p-values, then Benjamini-Hochberg over all sites.
+  two signal tests); the result is calibrated against its own empirical
+  null (central matching: ``N(m, s)`` fitted to the central quantiles,
+  robust to the right tail of modified sites) before converting to
+  p-values, then Benjamini-Hochberg over all sites.
+- **site gate**: the local false-discovery rate of the calibrated combined
+  statistic gives ``P(site modified) = 1 - lfdr``, so the gate and
+  ``pvalue`` / ``padj`` are two readings of the same test.  Read calls are
+  ``P(site modified) * P(read modified | site modified)``.
+
+  (Up to model version ``sm-1`` the gate was the lfdr of ``sqrt(LLR)`` of
+  the mixture model.  Its null has a heavy right tail that central matching
+  does not capture: in runs without any modification 6-10% of the sites got
+  ``P(site modified) > 0.5``, against 0.5% with the combined statistic.)
 
 When a run has too few scored sites for an empirical null, fixed constants
 are used instead (``calibration_mode = "fallback"``).
@@ -32,24 +37,38 @@ from typing import Optional
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.special import expit
 from scipy.stats import norm
 
 MIN_SITES_FOR_EMPIRICAL_NULL = 200
 COMPONENT_CORRELATION = 0.35
-# Fallback constants (null of sqrt(LLR) and of the combined z), used only
-# for runs with too few sites.  They correspond to "no recalibration": the
-# combined z is taken at face value and the gate uses a conservative
-# null centred at sqrt(LLR) = 2 with unit spread.
-_FALLBACK_GATE = (2.0, 1.0)
+# Fallback constants, used only for runs with too few sites: the combined z
+# is taken at face value (no recalibration), and the gate is the posterior
+# of a two-component normal model with a fixed, conservative prior: 95% of
+# the sites unmodified, modified sites centred at z = 3 (P(site) = 0.5 at
+# z ~ 2.5).
 _FALLBACK_COMBINED = (0.0, 1.0)
 _FALLBACK_MEANPOST = (0.0, 0.1)
+_FALLBACK_PI0 = 0.95
+_FALLBACK_ALT_MEAN = 3.0
+# The empirical null is a normal fitted to these central quantiles.  When
+# fewer than _MIN_DISTINCT_QUANTILES of them differ (the scores take only a
+# few values, e.g. a discrete error test alone), they do not resolve a
+# spread and the fit is not attempted.  Counting distinct quantiles, not
+# distinct scores, keeps the decision independent of the number of sites.
+_NULL_QUANTILES = np.linspace(0.05, 0.75, 15)
+_MIN_DISTINCT_QUANTILES = 8
 _LFDR_GRID = 2000
+# The lfdr curve is tabulated on a fixed range of null-standardised scores,
+# so that a few extreme sites cannot stretch the grid and blur it where the
+# other sites are.  Below the range the lfdr is 1, above it 0.
+_LFDR_RANGE = (-8.0, 12.0)
 
 
 def null_fit(values: NDArray[np.float64]) -> tuple[float, float]:
     """Fit ``N(m, s)`` to the 5-75% quantiles of ``values`` (central matching)."""
     v = values[np.isfinite(values)]
-    qs = np.linspace(0.05, 0.75, 15)
+    qs = _NULL_QUANTILES
     emp = np.quantile(v, qs)
     zq = norm.ppf(qs)
     m, s = np.linalg.lstsq(np.vstack([np.ones_like(zq), zq]).T, emp, rcond=None)[0]
@@ -65,7 +84,7 @@ def _lfdr_curve(z: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np
     iqr = (np.quantile(z, 0.75) - np.quantile(z, 0.25)) / 1.34
     spread = min(z.std(), iqr) if iqr > 0 else z.std()
     bw = 0.9 * max(spread, 1e-3) * len(z) ** -0.2
-    grid = np.linspace(z.min() - 1, z.max() + 1, _LFDR_GRID)
+    grid = np.linspace(*_LFDR_RANGE, _LFDR_GRID)
     dens = np.zeros(len(grid))
     for chunk in np.array_split(z, max(1, len(z) // 5000)):
         dens += np.exp(-0.5 * ((grid[:, None] - chunk[None, :]) / bw) ** 2).sum(1)
@@ -98,7 +117,9 @@ class Calibration:
 
     mode: str
     n_sites: int
-    gate_null: tuple[float, float]
+    """Sites with a finite combined statistic (those that enter the calibration)."""
+    n_fitted: int
+    """Sites where the single-molecule mixture could be fitted."""
     combined_null: tuple[float, float]
     meanpost_center: tuple[float, float]
     lfdr_grid: list[float] = field(default_factory=list)
@@ -111,21 +132,22 @@ class Calibration:
     @classmethod
     def from_dict(cls, d: dict) -> "Calibration":
         d = dict(d)
-        for k in ("gate_null", "combined_null", "meanpost_center"):
+        for k in ("combined_null", "meanpost_center"):
             d[k] = tuple(d[k])
         return cls(**d)
 
-    def site_probability(self, llr: NDArray[np.float64]) -> NDArray[np.float64]:
-        """P(site modified) from the mixture LLR (0 where the LLR is missing)."""
-        t = np.sqrt(np.maximum(np.asarray(llr, dtype=np.float64), 0.0))
-        m, s = self.gate_null
-        z = (t - m) / s
-        out = np.zeros(len(t))
+    def site_probability(self, combined: NDArray[np.float64]) -> NDArray[np.float64]:
+        """P(site modified) from the combined z (0 where it is missing)."""
+        m, s = self.combined_null
+        z = (np.asarray(combined, dtype=np.float64) - m) / s
+        out = np.zeros(len(z))
         ok = np.isfinite(z)
         if self.lfdr_grid:
             out[ok] = 1.0 - np.interp(z[ok], self.lfdr_grid, self.lfdr_values, left=1.0, right=0.0)
-        else:  # fallback: one-sided normal tail as a stand-in for 1 - lfdr
-            out[ok] = norm.cdf(z[ok]) * (z[ok] > 0)
+        else:  # fallback: fixed two-component normal model, from the log odds (no underflow)
+            log_odds = (_FALLBACK_ALT_MEAN * z[ok] - 0.5 * _FALLBACK_ALT_MEAN ** 2
+                        - np.log(_FALLBACK_PI0 / (1.0 - _FALLBACK_PI0)))
+            out[ok] = np.where(z[ok] > 0, expit(log_odds), 0.0)
         return out
 
     def combined_z(
@@ -173,30 +195,34 @@ def fit_calibration(
 ) -> Calibration:
     """Fit the run-level calibration from all sites' raw statistics."""
     llr = np.asarray(llr, dtype=np.float64)
-    t = np.sqrt(np.maximum(llr, 0.0))
-    t_ok = t[np.isfinite(t)]
     mp = np.asarray(meanpost_diff, dtype=np.float64)
     mp_ok = mp[np.isfinite(mp)]
-    n_sites = int(np.isfinite(llr).sum())
-    if n_sites < min_sites or len(mp_ok) < min_sites:
-        cal = Calibration(
-            mode="fallback", n_sites=n_sites, gate_null=_FALLBACK_GATE,
-            combined_null=_FALLBACK_COMBINED, meanpost_center=_FALLBACK_MEANPOST,
-        )
-        return cal
-    gate = null_fit(t_ok)
-    z_gate = (t_ok - gate[0]) / gate[1]
-    grid, lfdr = _lfdr_curve(z_gate)
-    med = float(np.median(mp_ok))
-    mad = float(1.4826 * np.median(np.abs(mp_ok - med))) or float(mp_ok.std()) or 1.0
-    cal = Calibration(
-        mode="empirical", n_sites=n_sites, gate_null=gate, combined_null=(0.0, 1.0),
-        meanpost_center=(med, mad), lfdr_grid=grid.tolist(), lfdr_values=lfdr.tolist(),
-    )
+    n_fitted = int(np.isfinite(llr).sum())
+    # The posterior difference needs enough mixture fits to be standardised
+    # empirically; the all-read components exist without a fit, so the null of
+    # the combined statistic is decided separately, on its own count.
+    if len(mp_ok) >= min_sites:
+        med = float(np.median(mp_ok))
+        mad = float(1.4826 * np.median(np.abs(mp_ok - med))) or float(mp_ok.std()) or 1.0
+        center = (med, mad)
+    else:
+        center = _FALLBACK_MEANPOST
+    cal = Calibration(mode="fallback", n_sites=0, n_fitted=n_fitted,
+                      combined_null=_FALLBACK_COMBINED, meanpost_center=center)
     comb = cal.combined_z(mp, z_feat, z_dtw, z_err)
     comb_ok = comb[np.isfinite(comb)]
-    if len(comb_ok) >= min_sites:
-        cal.combined_null = null_fit(comb_ok)
+    cal.n_sites = len(comb_ok)
+    if len(comb_ok) < min_sites:
+        return cal
+    if len(np.unique(np.quantile(comb_ok, _NULL_QUANTILES))) < _MIN_DISTINCT_QUANTILES:
+        return cal  # tied scores: the central quantiles do not resolve a null
+    null = null_fit(comb_ok)
+    if not (np.isfinite(null[0]) and np.isfinite(null[1]) and null[1] > 0):
+        return cal
+    cal.mode = "empirical"
+    cal.combined_null = null
+    grid, lfdr = _lfdr_curve((comb_ok - null[0]) / null[1])
+    cal.lfdr_grid, cal.lfdr_values = grid.tolist(), lfdr.tolist()
     return cal
 
 
@@ -220,4 +246,4 @@ def apply_calibration(
     padj = np.ones(len(p))
     scope = np.ones(len(p), dtype=bool) if padj_scope is None else padj_scope
     padj[scope] = benjamini_hochberg(p[scope])
-    return {"p_site": cal.site_probability(llr), "z_combined": comb, "pvalue": p, "padj": padj}
+    return {"p_site": cal.site_probability(comb), "z_combined": comb, "pvalue": p, "padj": padj}

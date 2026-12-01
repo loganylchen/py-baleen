@@ -179,8 +179,86 @@ class TestCalibration:
         assert cal.mode == "fallback"
         again = Calibration.from_dict(cal.to_dict())
         assert again == cal
-        out = apply_calibration(cal, np.array([0.0, 50.0]), np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2))
-        assert out["p_site"][1] > out["p_site"][0]
+        # fixed two-component model on the combined z: 0.5 near z = 2.5, nothing below 0
+        zs = np.array([-1.0, 1.0, 2.5, 4.0])
+        out = apply_calibration(cal, np.ones(4), np.full(4, np.nan), zs, np.full(4, np.nan), np.full(4, np.nan))
+        np.testing.assert_allclose(out["z_combined"], zs)
+        assert out["p_site"][0] == 0.0 and out["p_site"][1] < 0.05
+        assert 0.4 < out["p_site"][2] < 0.6 and out["p_site"][3] > 0.95
+        # a very large score is a probability of 1, not an underflow
+        huge = apply_calibration(cal, np.ones(1), np.full(1, np.nan), np.array([45.0]), np.full(1, np.nan), np.full(1, np.nan))
+        assert huge["p_site"][0] == pytest.approx(1.0)
+
+    def test_gate_follows_the_combined_test_not_the_llr(self) -> None:
+        rng = np.random.default_rng(9)
+        n, k = 3000, 60
+        mp = rng.normal(0, 0.05, n)
+        zf, zd, ze = (rng.normal(0, 1, n) for _ in range(3))
+        llr = rng.chisquare(3, n)
+        llr[:k] += 500.0                 # huge mixture LLR, but no support from the combined test
+        for z in (zf, zd, ze):
+            z[k:2 * k] += 4.0            # supported by the combined test, ordinary LLR
+        mp[k:2 * k] += 0.4
+        cal = fit_calibration(llr, mp, zf, zd, ze)
+        out = apply_calibration(cal, llr, mp, zf, zd, ze)
+        assert out["p_site"][:k].mean() < 0.1
+        assert out["p_site"][k:2 * k].mean() > 0.9
+        # the gate is a monotone function of the p-value
+        order = np.argsort(out["pvalue"])
+        assert (np.diff(out["p_site"][order]) <= 1e-12).all()
+
+    def test_sparse_mixture_fits_still_calibrate_empirically(self) -> None:
+        rng = np.random.default_rng(11)
+        n, fitted = 1000, 150           # fewer mixture fits than needed, plenty of all-read scores
+        llr = np.full(n, np.nan); llr[:fitted] = rng.chisquare(3, fitted)
+        mp = np.full(n, np.nan); mp[:fitted] = rng.normal(0, 0.05, fitted)
+        zf, zd, ze = (rng.normal(0, 1.5, n) for _ in range(3))
+        cal = fit_calibration(llr, mp, zf, zd, ze)
+        assert cal.mode == "empirical" and cal.lfdr_grid
+        assert (cal.n_sites, cal.n_fitted) == (n, fitted)
+        assert cal.meanpost_center == (0.0, 0.1)          # too few fits: fixed centre for that component
+        assert cal.combined_null[1] > 1.2                 # the inflated spread is learned from the data
+        few = fit_calibration(llr[:100], mp[:100], zf[:100], zd[:100], ze[:100])
+        assert few.mode == "fallback" and not few.lfdr_grid
+        # enough scores but tied central quantiles: no null can be identified, so no certain calls
+        nan = np.full(n, np.nan)
+        tied = np.zeros(n); tied[:100] = 1.0
+        cal = fit_calibration(nan, nan, nan, nan, tied)
+        assert cal.mode == "fallback" and cal.combined_null == (0.0, 1.0)
+        out = apply_calibration(cal, nan, nan, nan, nan, tied)
+        assert out["p_site"].max() < 0.05 and out["padj"].min() > 0.05
+        two = np.zeros(n); two[:300] = -3.0               # a pile-up at 0 is not evidence of modification
+        cal = fit_calibration(nan, nan, nan, nan, two)
+        assert cal.mode == "fallback"
+        assert apply_calibration(cal, nan, nan, nan, nan, two)["p_site"].max() == 0.0
+        # a narrow but continuous null keeps its own centre: a run-wide shift is not site evidence
+        shifted = rng.normal(3.0, 0.4, n)
+        cal = fit_calibration(nan, nan, nan, nan, shifted)
+        assert cal.mode == "empirical" and cal.combined_null[0] == pytest.approx(3.0, abs=0.1)
+        out = apply_calibration(cal, nan, nan, nan, nan, shifted)
+        assert 0.3 < np.median(out["pvalue"]) < 0.7 and np.median(out["p_site"]) < 0.2
+        # ... also when the scores are quantised and the run is large (many repeated values)
+        coarse = np.round(rng.normal(3.0, 0.4, 10 * n), 2)
+        nan10 = np.full(10 * n, np.nan)
+        cal = fit_calibration(nan10, nan10, nan10, nan10, coarse)
+        assert cal.mode == "empirical" and cal.combined_null[0] == pytest.approx(3.0, abs=0.1)
+        out = apply_calibration(cal, nan10, nan10, nan10, nan10, coarse)
+        assert 0.3 < np.median(out["pvalue"]) < 0.7 and np.median(out["p_site"]) < 0.2
+
+    def test_one_extreme_site_does_not_erase_the_others(self) -> None:
+        rng = np.random.default_rng(10)
+        n, k = 1000, 20
+        mp = rng.normal(0, 1e-5, n)      # posterior differences cluster tightly: a tiny MAD
+        zf, zd, ze = (rng.normal(0, 1, n) for _ in range(3))
+        for z in (zf, zd, ze):
+            z[:k] += 6.0
+        llr = rng.chisquare(3, n)
+        base = apply_calibration(fit_calibration(llr, mp, zf, zd, ze), llr, mp, zf, zd, ze)
+        mp[-1] = 0.9                     # one site with an enormous standardised difference
+        out = apply_calibration(fit_calibration(llr, mp, zf, zd, ze), llr, mp, zf, zd, ze)
+        assert np.median(base["p_site"][:k]) > 0.99
+        assert np.median(out["p_site"][:k]) > 0.99
+        assert out["p_site"][-1] == pytest.approx(1.0)
 
     def test_missing_components(self) -> None:
         cal = fit_calibration(np.ones(10), np.zeros(10), np.zeros(10), np.zeros(10), np.zeros(10))
@@ -254,7 +332,7 @@ class TestIntegratedPipeline:
         assert (no_bam / "site_results.tsv").read_text() == (out_dir / "site_results.tsv").read_text()
         assert not (no_bam / "read_results.bam").exists()
         cal = json.loads((out_dir / "calibration.json").read_text())
-        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-1"  # tiny run
+        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-2"  # tiny run
         with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
             tagged = [a for a in bam.fetch() if a.has_tag("ML")]
         assert tagged
