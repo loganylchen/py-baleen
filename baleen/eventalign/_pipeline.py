@@ -1634,10 +1634,10 @@ def run_pipeline_streaming(
     write_bam: bool = True,
     resume: bool = False,
     read_intersection: bool = True,
-    signal_backend: str = "f5c",
+    signal_backend: str = "krill",
     chemistry: str = "auto",
     align_threads: Optional[int] = None,
-    read_model: str = "dtw-hmm",
+    read_model: str = "auto",
 ) -> tuple[dict[str, Any], PipelineMetadata]:
     """Memory-efficient streaming pipeline: DTW → HMM → aggregation per contig.
 
@@ -1670,10 +1670,10 @@ def run_pipeline_streaming(
     hmm_params
         Optional trained HMM parameters.
     signal_backend
-        ``"f5c"`` (default): ``f5c eventalign`` against the reference (needs
-        FASTQs).  ``"krill"``: in-memory event alignment of each read's
+        ``"krill"`` (default): in-memory event alignment of each read's
         signal to its own basecalls, projected to the reference through the
-        BAM; the FASTQ inputs are not needed and may be ``None``.
+        BAM; the FASTQ inputs are not needed and may be ``None``.  ``"f5c"``:
+        ``f5c eventalign`` against the reference (needs FASTQs).
     chemistry
         ``"auto"`` (from the BLOW5 sampling rate), ``"rna002"`` or
         ``"rna004"``.
@@ -1681,16 +1681,16 @@ def run_pipeline_streaming(
         Threads per worker for the krill aligner.  Default: the CPUs
         available to this process divided by ``threads``.
     read_model
-        ``"dtw-hmm"`` (default): the DTW / kNN / HMM per-read probabilities
-        and the Fisher site test.  ``"integrated"`` (RNA002 only): adds the
-        single-molecule model (signal level + denoised DTW + base calling)
-        and the calibrated combined site test instead of the DTW / HMM
-        stages, which are not run (no raw-sample pairwise DTW; ``run_hmm``,
-        ``hmm_params`` and ``legacy_scoring`` have no effect).  Read calls
-        in the BAM are P(site) x P(read | site) and every column of the
-        site TSV comes from this model (more columns are added; see
-        :mod:`baleen.eventalign._integrated`).  ``"auto"``: integrated for
-        RNA002, dtw-hmm otherwise.
+        ``"auto"`` (default): integrated for RNA002, dtw-hmm otherwise.
+        ``"integrated"`` (RNA002 only): the single-molecule model (signal
+        level + denoised DTW + base calling) and the calibrated combined site
+        test instead of the DTW / HMM stages, which are not run (no
+        raw-sample pairwise DTW; ``run_hmm``, ``hmm_params`` and
+        ``legacy_scoring`` have no effect).  Read calls in the BAM are
+        P(site) x P(read | site) and every column of the site TSV comes from
+        this model (more columns are added; see
+        :mod:`baleen.eventalign._integrated`).  ``"dtw-hmm"``: the DTW / kNN
+        / HMM per-read probabilities and the Fisher site test.
 
     Returns
     -------
@@ -1820,6 +1820,11 @@ def run_pipeline_streaming(
             "use read_model='dtw-hmm'"
         )
     logger.info("[Step 2/5] Read model: %s", read_model)
+    if read_model == "integrated" and (hmm_params is not None or not run_hmm or legacy_scoring):
+        logger.warning(
+            "  hmm_params / run_hmm / legacy_scoring have no effect with the integrated "
+            "read model; use read_model='dtw-hmm' for the DTW / HMM path"
+        )
     pore_given = any(a == "--pore" or a.startswith("--pore=") for a in (extra_f5c_args or []))
     if signal_backend == "f5c" and chemistry == "rna004" and not pore_given:
         # f5c's default pore model is r9 (RNA002 with --rna).

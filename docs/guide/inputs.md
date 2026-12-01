@@ -1,15 +1,16 @@
 # Inputs
 
 Baleen compares two conditions — a **native** sample and an **IVT** (in vitro
-transcribed, unmodified) control. For **each** condition you supply three files,
-plus a single shared reference FASTA.
+transcribed, unmodified) control. For **each** condition you supply a BAM and a
+BLOW5 file (and a FASTQ if you use the f5c backend), plus a single shared
+reference FASTA.
 
 ## Required files per condition
 
 | File | Flag (native / IVT) | Requirements |
 |------|---------------------|--------------|
 | BAM | `--native-bam` / `--ivt-bam` | Aligned to the reference, **coordinate-sorted and indexed** (`.bai`). |
-| FASTQ | `--native-fastq` / `--ivt-fastq` | Basecalled reads, bgzip-compressed (`.fq.gz`). |
+| FASTQ | `--native-fastq` / `--ivt-fastq` | Only with `--signal-backend f5c`: basecalled reads, bgzip-compressed (`.fq.gz`). The default krill backend takes the sequences from the BAM, which must therefore contain them (no hard clipping). |
 | BLOW5 | `--native-blow5` / `--ivt-blow5` | Raw signal in BLOW5/SLOW5 format, indexed (`.blow5.idx`). |
 
 ## Shared reference
@@ -31,7 +32,7 @@ samtools faidx ref.fa
 # BLOW5 signal index (slow5tools)
 slow5tools index native.blow5
 
-# FASTQ read index for f5c (produces .fq.gz.index, .index.fai, .index.gzi, .index.readdb)
+# Only for --signal-backend f5c: FASTQ read index (produces .fq.gz.index, .index.fai, .index.gzi, .index.readdb)
 f5c index --slow5 native.blow5 native.fq.gz
 ```
 

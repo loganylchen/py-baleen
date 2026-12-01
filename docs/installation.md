@@ -5,13 +5,26 @@
 | Requirement | Notes |
 |-------------|-------|
 | Python ≥ 3.9 | 3.9 – 3.11 are tested. |
-| [f5c](https://github.com/hasindu2008/f5c) ≥ 1.4 | Must be on `PATH`. Used for nanopore event alignment. |
+| [krill](https://github.com/loganylchen/krill-dist) ≥ 0.1.8, < 0.2 | Default signal-alignment backend. Wheels for Python 3.10 – 3.12 on Linux x86_64; installed from its own index (see below). |
+| [f5c](https://github.com/hasindu2008/f5c) ≥ 1.4 | Only for `--signal-backend f5c`: must then be on `PATH`. |
 | CUDA toolkit | **Optional.** Enables GPU-accelerated DTW. Without it, Baleen falls back to a CPU (`tslearn`) backend automatically. |
 
+!!! warning "krill is not on PyPI under that name"
+    The PyPI package called `krill` is an unrelated project. Install the nanopore
+    aligner from its own index, after Baleen:
+
+    ```bash
+    pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/
+    ```
+
+    Without it `baleen run` stops at start-up with this instruction; the
+    Docker images already contain it. On platforms without a krill wheel use
+    `--signal-backend f5c`.
+
 !!! note "f5c is an external tool"
-    Baleen shells out to the `f5c` binary; it is not installed by `pip`.
-    Install it separately and make sure `f5c --version` works from your shell
-    before running the pipeline.
+    With `--signal-backend f5c` Baleen shells out to the `f5c` binary; it is not
+    installed by `pip`. Install it separately and make sure `f5c --version`
+    works from your shell.
 
 ## Install from source
 
@@ -63,7 +76,7 @@ pip install ".[docs]"
 
 ## Docker
 
-Pre-built images bundle the **CPU build of f5c** (in both the CPU and GPU
+Pre-built images bundle **krill** and the **CPU build of f5c** (in both the CPU and GPU
 images; the GPU image keeps eventalign on the CPU so the whole GPU is left for
 the CUDA DTW) and ship `baleen` as the entrypoint. Both variants live in a
 single repository `py-baleen`, distinguished by a tag **suffix** (`-cpu` /

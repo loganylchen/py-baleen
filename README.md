@@ -4,10 +4,14 @@
 
 Baleen detects RNA modifications by comparing ionic current signals between native and IVT (in vitro transcribed) nanopore reads. It uses CUDA-accelerated Dynamic Time Warping (DTW) to compute signal distances and a three-stage hierarchical pipeline (Empirical-Bayes null estimation, anchored mixture EM, gap-aware HMM smoothing) to call per-read and per-site modification probabilities.
 
+For RNA002 data the default is the **integrated single-molecule model**: every read is scored at every position from its signal level, a denoised DTW distance to the control reads and its base-calling errors, and the sites are tested with a calibrated combination of these. Signal is aligned in memory by [krill](https://github.com/loganylchen/krill-dist), so no FASTQ is needed. RNA004 data and `--read-model dtw-hmm` use the DTW/HMM pipeline described below.
+
 📖 **Full documentation: <https://loganylchen.github.io/py-baleen/>**
 
 ## Key Features
 
+- **Integrated single-molecule model (default for RNA002)** — a two-component mixture per site on signal level, denoised DTW and base-calling evidence gives each read a modification probability and each site a stoichiometry; four site tests are combined and calibrated against the run's own null. On rRNA mixtures and HEK293T m6A it ranks sites better than the DTW/HMM model, most clearly at low stoichiometry.
+- **In-memory signal alignment (krill, default)** — each read's signal is aligned to its own basecalls and projected to the reference through the BAM: no FASTQ, no temporary files. `--signal-backend f5c` keeps the f5c eventalign path.
 - **CUDA-accelerated DTW** — Batched multi-position GPU kernel processes all positions per contig in a single launch with concurrent CUDA streams. Automatic CPU fallback via tslearn.
 - **Three-stage hierarchical modification calling**
   - **V1**: Robust IVT null estimation with coverage-adaptive three-level shrinkage (position → local window → global)
@@ -48,7 +52,9 @@ docker pull ghcr.io/loganylchen/py-baleen:latest-gpu
 ### Prerequisites
 
 - Python >= 3.9
-- [f5c](https://github.com/hasindu2008/f5c) (>= v1.4) on `PATH` for event alignment
+- [krill](https://github.com/loganylchen/krill-dist) ≥ 0.1.8, < 0.2 for signal alignment (the default backend; Python 3.10–3.12, Linux x86_64). It is **not** the PyPI package of that name — install it from its own index:
+  `pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/`
+- [f5c](https://github.com/hasindu2008/f5c) (>= v1.4) on `PATH` — only for `--signal-backend f5c`
 - CUDA toolkit (optional, for GPU-accelerated DTW)
 
 ## Quick Start
@@ -58,14 +64,15 @@ docker pull ghcr.io/loganylchen/py-baleen:latest-gpu
 ```bash
 baleen run \
     --native-bam native.bam \
-    --native-fastq native.fq.gz \
     --native-blow5 native.blow5 \
     --ivt-bam ivt.bam \
-    --ivt-fastq ivt.fq.gz \
     --ivt-blow5 ivt.blow5 \
     --ref ref.fa \
     -o results/
 ```
+
+The chemistry (RNA002 / RNA004) is read from the BLOW5 files. To run the f5c + DTW/HMM pipeline instead, add
+`--signal-backend f5c --read-model dtw-hmm --native-fastq native.fq.gz --ivt-fastq ivt.fq.gz`.
 
 This produces:
 
@@ -88,16 +95,18 @@ baleen aggregate \
 ```bash
 docker run --rm -v $(pwd):/data btrspg/py-baleen:latest-cpu run \
     --native-bam /data/native.bam \
-    --native-fastq /data/native.fq.gz \
     --native-blow5 /data/native.blow5 \
     --ivt-bam /data/ivt.bam \
-    --ivt-fastq /data/ivt.fq.gz \
     --ivt-blow5 /data/ivt.blow5 \
     --ref /data/ref.fa \
     -o /data/results/
 ```
 
 ## Pipeline Overview
+
+**Integrated model (default, RNA002)**: krill signal alignment → per-read features (signal level, denoised DTW distance to the control reads, base-calling observations) → single-molecule mixture per site → four site tests combined and calibrated over the whole run → `site_results.tsv` and `read_results.bam`. See the [pipeline overview](https://loganylchen.github.io/py-baleen/guide/overview/).
+
+**DTW/HMM model (RNA004, or `--read-model dtw-hmm`)**:
 
 ```
 Native reads ──┐                                              ┌── site_results.tsv
@@ -130,10 +139,10 @@ Reference ───────────────────────�
 | Input | Format | Description |
 |-------|--------|-------------|
 | `--native-bam` | BAM (indexed) | Native direct RNA sequencing alignments |
-| `--native-fastq` | FASTQ (.gz) | Native basecalled reads |
+| `--native-fastq` | FASTQ (.gz) | Native basecalled reads — only with `--signal-backend f5c` |
 | `--native-blow5` | BLOW5 | Native raw signal file |
 | `--ivt-bam` | BAM (indexed) | IVT control alignments |
-| `--ivt-fastq` | FASTQ (.gz) | IVT basecalled reads |
+| `--ivt-fastq` | FASTQ (.gz) | IVT basecalled reads — only with `--signal-backend f5c` |
 | `--ivt-blow5` | BLOW5 | IVT raw signal file |
 | `--ref` | FASTA (indexed) | Reference transcriptome |
 
@@ -146,7 +155,7 @@ All BAM files must be sorted and indexed (`.bai`). The reference FASTA must be i
 | Column | Description |
 |--------|-------------|
 | `contig` | Reference contig name |
-| `position` | 0-based genomic position (center of k-mer) |
+| `position` | 1-based position on the contig (centre of the k-mer) |
 | `kmer` | Reference k-mer at this position |
 | `mod_ratio` | Estimated modification fraction (Beta-Binomial MAP) |
 | `ci_low`, `ci_high` | 95% credible interval |
@@ -156,6 +165,8 @@ All BAM files must be sorted and indexed (`.bai`). The reference FASTA must be i
 | `n_native`, `n_ivt` | Read coverage |
 | `mean_p_mod` | Mean of native `p_mod_hmm` |
 | `stoichiometry` | Fraction of native reads with `p_mod_hmm > 0.5` |
+
+With the integrated model the same columns are computed from that model (`pvalue`/`padj`: calibrated combined test; `stoichiometry`: expected fraction of modified reads) and ten more are added — see [Outputs](https://loganylchen.github.io/py-baleen/guide/outputs/).
 
 ### Read-level mod-BAM (`read_results.bam`)
 
@@ -178,6 +189,9 @@ Common flags (see the [full CLI reference](https://loganylchen.github.io/py-bale
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
+| `--signal-backend` | krill | Signal alignment: `krill` (in memory, no FASTQ) or `f5c` |
+| `--read-model` | auto | `auto` (integrated for RNA002, dtw-hmm for RNA004), `integrated`, or `dtw-hmm` |
+| `--chemistry` | auto | `rna002` / `rna004`; detected from the BLOW5 sampling rate |
 | `--threads` | 8 | Parallel workers for contig processing |
 | `--padding` | 1 | Flanking positions for signal concatenation |
 | `--min-depth` | 15 | Minimum depth per contig (see `--depth-mode`) |
@@ -185,11 +199,11 @@ Common flags (see the [full CLI reference](https://loganylchen.github.io/py-bale
 | `--min-mapq` | 0 | Minimum mapping quality filter |
 | `--subsample-n` | 300 | Max reads per condition per contig |
 | `--cuda` / `--no-cuda` | auto | Force CUDA or CPU for DTW |
-| `--hmm-params` | unsupervised | Path to trained HMM parameters JSON |
-| `--no-hmm` | off | Skip HMM smoothing (output V2 scores only) |
+| `--hmm-params` | unsupervised | Path to trained HMM parameters JSON (DTW/HMM model only) |
+| `--no-hmm` | off | Skip HMM smoothing (DTW/HMM model only) |
 | `--target` | all | Contig name, comma-separated list, or file |
 | `--resume` | off | Reuse per-contig slices from a prior run |
-| `--no-read-intersection` | off | Skip BAM ∩ FASTQ ∩ BLOW5 read-id gating |
+| `--no-read-intersection` | off | Skip the BAM ∩ BLOW5 (∩ FASTQ with f5c) read-id gating |
 | `--no-read-bam` | off | Skip mod-BAM output |
 | `--keep-intermediate` | off | Keep per-contig intermediate directory |
 
@@ -211,10 +225,10 @@ from baleen import run_pipeline_streaming, load_read_results
 # Run pipeline — returns (output_paths, metadata)
 output_paths, metadata = run_pipeline_streaming(
     native_bam="native.bam",
-    native_fastq="native.fq.gz",
+    native_fastq=None,          # FASTQs are only needed with signal_backend="f5c"
     native_blow5="native.blow5",
     ivt_bam="ivt.bam",
-    ivt_fastq="ivt.fq.gz",
+    ivt_fastq=None,
     ivt_blow5="ivt.blow5",
     ref_fasta="ref.fa",
     output_dir="results/",

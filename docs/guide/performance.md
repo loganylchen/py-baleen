@@ -1,7 +1,10 @@
 # Performance & Scaling
 
-DTW dominates the wall-clock time of a Baleen run; everything after it (HMM,
-aggregation) is comparatively cheap. This page covers the DTW backend, memory
+With the DTW/HMM model, DTW dominates the wall-clock time of a Baleen run;
+everything after it (HMM, aggregation) is comparatively cheap. The integrated
+model (default for RNA002) does not compute the raw-sample pairwise DTW: its
+single DTW pass runs on 5-sample block means and the per-site model on the CPU
+becomes the larger share, so it scales with `--threads` (one core per worker). This page covers the DTW backend, memory
 behaviour, and the knobs that control throughput.
 
 ## DTW backend

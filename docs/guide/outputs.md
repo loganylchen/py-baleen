@@ -12,12 +12,14 @@ and removed on completion unless you pass `--keep-intermediate`.
 
 ## `site_results.tsv` { #site_results-tsv }
 
-One row per tested genomic position. Columns, in order:
+One row per tested genomic position. The table below describes the DTW/HMM
+model; with the integrated model (the default for RNA002) the same columns hold
+that model's results — see [below](#site_results-integrated). Columns, in order:
 
 | # | Column | Type | Description |
 |---|--------|------|-------------|
 | 1 | `contig` | str | Reference/transcript name. |
-| 2 | `position` | int | 0-based position on the contig. |
+| 2 | `position` | int | 1-based position on the contig (the centre of the k-mer). |
 | 3 | `kmer` | str | Reference k-mer centred on the position. |
 | 4 | `mod_ratio` | float | MAP estimate of modification stoichiometry (Beta-Binomial). |
 | 5 | `ci_low` | float | 2.5th percentile of the Beta posterior. |
@@ -90,7 +92,8 @@ modification probabilities encoded in SAM tags. Compatible with
 | `RG:Z` | string | Read group: `native` or `ivt`. |
 
 The `p_mod_hmm` written here is the final per-read probability from the V3
-gap-aware HMM stage.
+gap-aware HMM stage. With the integrated model the value is
+`P(site modified) × P(read modified | site modified)` instead.
 
 ### Reading read-level calls
 

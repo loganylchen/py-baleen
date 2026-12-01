@@ -4,7 +4,7 @@ Baleen exposes two sub-commands:
 
 | Command | Purpose |
 |---------|---------|
-| [`baleen run`](#baleen-run) | Full pipeline: read-ID intersection → f5c eventalign → DTW → HMM → site aggregation. |
+| [`baleen run`](#baleen-run) | Full pipeline: read-ID intersection → signal alignment → read model → site calls. |
 | [`baleen aggregate`](#baleen-aggregate) | Re-run HMM and/or site aggregation from a saved `.pkl`, skipping DTW. |
 
 ```bash
@@ -20,10 +20,10 @@ baleen aggregate --help
 | Flag | Description |
 |------|-------------|
 | `--native-bam` | Native BAM (sorted + indexed). |
-| `--native-fastq` | Native FASTQ (`.fq.gz`). |
+| `--native-fastq` | Native FASTQ (`.fq.gz`). Only with `--signal-backend f5c`. |
 | `--native-blow5` | Native BLOW5 signal. |
 | `--ivt-bam` | IVT control BAM. |
-| `--ivt-fastq` | IVT control FASTQ. |
+| `--ivt-fastq` | IVT control FASTQ. Only with `--signal-backend f5c`. |
 | `--ivt-blow5` | IVT control BLOW5 signal. |
 | `--ref` | Reference FASTA (indexed with `.fai`). |
 
@@ -58,7 +58,19 @@ baleen aggregate --help
 | `--no-cuda` | off | Force the CPU (`tslearn`) backend. |
 | `--gpu-memory-limit BYTES` | auto-detect | GPU memory budget for concurrent DTW workers. |
 
+### Signal alignment and read model
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--signal-backend` | `krill` | `krill`: in-memory alignment of each read's signal to its own basecalls, projected through the BAM (direct RNA only; no FASTQ). `f5c`: `f5c eventalign` against the reference. |
+| `--read-model` | `auto` | `auto`: `integrated` for RNA002, `dtw-hmm` for RNA004. `integrated` (RNA002 only): single-molecule model and combined site test. `dtw-hmm`: DTW → HMM → Fisher test. See [Pipeline Overview](overview.md). |
+| `--chemistry` | `auto` | `rna002` or `rna004`; `auto` reads the sampling rate of the BLOW5 files. |
+| `--align-threads` | CPUs / `--threads` | krill aligner threads per worker. |
+
 ### HMM options
+
+These apply to the DTW/HMM model only; with the integrated model they have no
+effect (a warning is logged).
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -66,6 +78,8 @@ baleen aggregate --help
 | `--no-hmm` | off | Skip HMM smoothing; output V2 scores only. |
 
 ### f5c options
+
+Only with `--signal-backend f5c`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -80,16 +94,26 @@ baleen aggregate --help
 | `--no-primary-only` | off | Include secondary/supplementary alignments. |
 | `--keep-temp` | off | Do not clean up temporary files. |
 | `--no-read-bam` | off | Skip writing `read_results.bam`. |
-| `--no-read-intersection` | off | Skip the BAM ∩ FASTQ ∩ BLOW5 read-ID intersection. See [Inputs › Read-ID intersection](inputs.md#read-id-intersection). |
+| `--no-read-intersection` | off | Skip the BAM ∩ BLOW5 (∩ FASTQ with f5c) read-ID intersection. See [Inputs › Read-ID intersection](inputs.md#read-id-intersection). |
 
 ### Example
 
 ```bash
 baleen run \
-    --native-bam native.bam --native-fastq native.fq.gz --native-blow5 native.blow5 \
-    --ivt-bam ivt.bam --ivt-fastq ivt.fq.gz --ivt-blow5 ivt.blow5 \
+    --native-bam native.bam --native-blow5 native.blow5 \
+    --ivt-bam ivt.bam --ivt-blow5 ivt.blow5 \
     --ref ref.fa -o results/ \
     --threads 16 --subsample-n 100
+```
+
+The f5c + DTW/HMM pipeline of earlier versions:
+
+```bash
+baleen run \
+    --signal-backend f5c --read-model dtw-hmm \
+    --native-bam native.bam --native-fastq native.fq.gz --native-blow5 native.blow5 \
+    --ivt-bam ivt.bam --ivt-fastq ivt.fq.gz --ivt-blow5 ivt.blow5 \
+    --ref ref.fa -o results/
 ```
 
 ## `baleen aggregate`
