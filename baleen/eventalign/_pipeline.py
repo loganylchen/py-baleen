@@ -10,6 +10,7 @@ import pickle
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypedDict, Union, cast
@@ -18,7 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from tqdm.auto import tqdm
 
-from baleen import _cuda_dtw
+from baleen import _dtw
 from baleen.eventalign import _bam
 from baleen.eventalign import _f5c
 from baleen.eventalign import _signal
@@ -122,25 +123,36 @@ class ContigFailuresError(RuntimeError):
 
 
 FAILED_CONTIGS_FILENAME = "failed_contigs.txt"
-# A GPU DTW call that fails is retried after a device reset, then on halves
-# of its positions down to this depth (a failure caused by one position, or
-# by memory pressure, then costs only that part).
+# A GPU DTW call that fails is retried, then on halves of its positions down
+# to this depth (a call that did not fit the device memory then succeeds in
+# parts).
 _MAX_DTW_SPLIT_DEPTH = 3
 # How often the worker pool is rebuilt after a worker process died.
 _MAX_POOL_RESTARTS = 5
+_EXIT_GPU_UNUSABLE = 70
 _RUNNING_DIRNAME = ".running"
 # GPU DTW calls of this process that failed and were retried (per process;
 # a worker reports the count of each contig in its ContigSummary).
 _dtw_recoveries = 0
 
 
-def _reset_gpu() -> None:
-    """Destroy this process's CUDA context: an error such as an illegal
-    memory access is sticky, every later call in the same context fails."""
+class GpuUnusableError(RuntimeError):
+    """GPU DTW keeps failing in this process, even for a trivial input.
+
+    A CUDA context can be left unusable by an error (and there is no way to
+    reset it from here); only a new process gets a new context.  A pool
+    worker that raises this is terminated so that the pool is rebuilt.
+    """
+
+
+def _gpu_dtw_works(cuda_device: int) -> bool:
+    """Run a trivial DTW on the GPU: is the device still usable from this process?"""
+    probe = [[np.array([1.0, 2.0, 3.0], dtype=np.float32), np.array([1.0, 2.5], dtype=np.float32)]]
     try:
-        _cuda_dtw.cleanup()
-    except Exception:  # the reset is best effort
-        logger.debug("GPU reset failed", exc_info=True)
+        _dtw.dtw_multi_position_pairwise(probe, use_cuda=True, num_streams=1, device_id=cuda_device)
+    except Exception:
+        return False
+    return True
 
 
 def _dtw_with_retry(
@@ -149,42 +161,49 @@ def _dtw_with_retry(
     use_cuda: Optional[bool],
     num_cuda_streams: int,
     cuda_device: int,
+    num_threads: int = 0,
     _depth: int = 0,
 ) -> list[NDArray[np.float64]]:
     """Multi-position pairwise DTW that survives a GPU error.
 
-    A ``RuntimeError`` from the GPU backend leads to a device reset and one
-    retry; if that fails too, the positions are split in two halves which
-    are tried separately (up to ``_MAX_DTW_SPLIT_DEPTH`` times).  Errors of
-    the CPU backend and invalid input are not retried.
+    A ``RuntimeError`` from the GPU backend is retried once; if that fails
+    too, the positions are split in two halves which are tried separately
+    (up to ``_MAX_DTW_SPLIT_DEPTH`` times), which resolves a call that did
+    not fit the device memory.  Nothing is moved to the CPU, which would
+    be hundreds of times slower and hide the failure.  If the call cannot be
+    completed and even a trivial GPU call fails, :class:`GpuUnusableError`
+    is raised instead of the original error.  Errors of the CPU backend and
+    invalid input are not retried.
     """
     def call() -> list[NDArray[np.float64]]:
-        return _cuda_dtw.dtw_multi_position_pairwise(
+        return _dtw.dtw_multi_position_pairwise(
             signal_lists, use_cuda=use_cuda, num_streams=num_cuda_streams, device_id=cuda_device,
+            num_threads=num_threads,
         )
 
+    on_gpu = use_cuda is True or (use_cuda is None and _dtw.is_available())
     global _dtw_recoveries
     try:
         return call()
     except RuntimeError as exc:
-        if use_cuda is False or not _cuda_dtw.CUDA_AVAILABLE:
+        if not on_gpu:
             raise
         if _depth == 0:
             _dtw_recoveries += 1
-        logger.warning(
-            "    GPU DTW failed on %d position(s) (%s); resetting the device and retrying",
-            len(signal_lists), exc,
-        )
-    _reset_gpu()
+        logger.warning("    GPU DTW failed on %d position(s) (%s); retrying", len(signal_lists), exc)
     try:
         return call()
-    except RuntimeError:
+    except RuntimeError as exc:
         if len(signal_lists) < 2 or _depth >= _MAX_DTW_SPLIT_DEPTH:
+            if not _gpu_dtw_works(cuda_device):
+                raise GpuUnusableError(
+                    f"GPU DTW fails in this process even for a trivial input (last error: {exc})"
+                ) from exc
             raise
-    _reset_gpu()
     mid = len(signal_lists) // 2
     logger.warning("    retry failed; splitting into %d + %d positions", mid, len(signal_lists) - mid)
-    kwargs = dict(use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device, _depth=_depth + 1)
+    kwargs: dict[str, Any] = dict(use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device,
+                                  num_threads=num_threads, _depth=_depth + 1)
     return _dtw_with_retry(signal_lists[:mid], **kwargs) + _dtw_with_retry(signal_lists[mid:], **kwargs)
 
 
@@ -202,13 +221,27 @@ def _run_contig_worker(**kwargs: Any) -> "ContigSummary":
     marker = _running_marker(kwargs["per_contig_dir"], kwargs["contig"])
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.touch()
-    try:
-        return _process_contig_counting_recoveries(**kwargs)
-    finally:
+
+    def done() -> None:
         try:
             marker.unlink()
         except OSError:
             pass
+
+    try:
+        summary = _process_contig_counting_recoveries(**kwargs)
+    except GpuUnusableError as exc:
+        # Only a new process gets a new CUDA context.  Dying here, with the
+        # marker left in place, makes the parent rebuild the pool and run
+        # this contig again in a fresh process.
+        sys.stderr.write(f"baleen worker: {exc}; ending this worker process (contig {kwargs['contig']})\n")
+        sys.stderr.flush()
+        os._exit(_EXIT_GPU_UNUSABLE)
+    except BaseException:
+        done()
+        raise
+    done()
+    return summary
 
 
 def _process_contig_counting_recoveries(**kwargs: Any) -> "ContigSummary":
@@ -264,7 +297,7 @@ def _sanitize_contig_filename(name: str) -> str:
 # using different ``--min-depth``, modified BAMs, etc.
 
 _RESUME_PARAMS_FILENAME = ".run_params.json"
-_RESUME_FINGERPRINT_SCHEMA = 2
+_RESUME_FINGERPRINT_SCHEMA = 3
 
 
 def _file_fingerprint(path: Optional[PathLike]) -> Optional[dict]:
@@ -308,6 +341,7 @@ def _compute_resume_fingerprint(
     chemistry: Optional[str] = None,
     backend_version: Optional[str] = None,
     read_model: str = "dtw-hmm",
+    dtw_version: Optional[str] = None,
 ) -> dict:
     """Build a JSON-serializable dict capturing everything that would
     invalidate a partial run.
@@ -342,6 +376,7 @@ def _compute_resume_fingerprint(
             "signal_backend": str(signal_backend),
             "chemistry": chemistry,
             "backend_version": backend_version,
+            "dtw_version": dtw_version,
             "read_model": str(read_model),
             "model_version": _integrated_versions()[0] if read_model == "integrated" else None,
             "raw_format_version": _integrated_versions()[1] if read_model == "integrated" else None,
@@ -572,8 +607,8 @@ class _SerializedPayload(TypedDict):
     metadata: PipelineMetadata
 
 
-_dtw_distance = cast(_DtwDistanceFn, _cuda_dtw.dtw_distance)
-_dtw_pairwise_varlen = _cuda_dtw.dtw_pairwise_varlen
+_dtw_distance = cast(_DtwDistanceFn, _dtw.dtw_distance)
+_dtw_pairwise_varlen = _dtw.dtw_pairwise_varlen
 
 
 def _compute_pairwise_distances(
@@ -590,7 +625,7 @@ def _compute_pairwise_distances(
     )
     t0 = time.perf_counter()
 
-    want_cuda = use_cuda is True or (use_cuda is None and _cuda_dtw.CUDA_AVAILABLE)
+    want_cuda = use_cuda is True or (use_cuda is None and _dtw.is_available())
 
     if want_cuda:
         matrix = _dtw_pairwise_varlen(
@@ -608,17 +643,11 @@ def _compute_pairwise_distances(
 def _compute_pairwise_batch(
     signals: list[NDArray[np.float32]],
 ) -> NDArray[np.float64]:
-    from tslearn.metrics import dtw as _tslearn_dtw
-
+    """Pairwise DTW on the CPU."""
     n = len(signals)
-    prepped = [s.reshape(-1, 1) for s in signals]
-    matrix = np.zeros((n, n), dtype=np.float64)
-    for i in range(n):
-        for j in range(i + 1, n):
-            d = float(_tslearn_dtw(prepped[i], prepped[j]))
-            matrix[i, j] = d
-            matrix[j, i] = d
-    return matrix
+    if n < 2:
+        return np.zeros((n, n), dtype=np.float64)
+    return _dtw.dtw_pairwise_varlen(signals, use_cuda=False)
 
 
 def _compute_pairwise_loop(
@@ -719,7 +748,7 @@ def _get_gpu_memory(cuda_devices: Optional[list[int]] = None) -> list[int]:
     list[int]
         Memory in bytes per device.  Falls back to ``[8 GB]`` on failure.
     """
-    all_mems = _cuda_dtw.get_per_device_memory()
+    all_mems = _dtw.get_per_device_memory()
     if not all_mems:
         return [8 * 1024 ** 3]
     if cuda_devices is not None:
@@ -761,6 +790,7 @@ def _run_chunked_dtw(
     cuda_device: int,
     gpu_memory_bytes: Optional[int],
     num_workers: int,
+    num_threads: int = 0,
 ) -> list[NDArray[np.float64]]:
     """Pairwise DTW for many positions, batched to fit the GPU.
 
@@ -790,7 +820,7 @@ def _run_chunked_dtw(
     current_chunk: list[int] = []
     current_estimate = 0
     for i, sigs in enumerate(signal_lists):
-        pos_estimate = _cuda_dtw.estimate_gpu_memory([sigs])
+        pos_estimate = _dtw.estimate_gpu_memory([sigs])
         if current_chunk and current_estimate + pos_estimate > chunk_mem_limit:
             chunks.append(current_chunk)
             current_chunk = [i]
@@ -808,6 +838,7 @@ def _run_chunked_dtw(
             use_cuda=use_cuda,
             num_cuda_streams=num_cuda_streams,
             cuda_device=cuda_device,
+            num_threads=num_threads,
         ))
     return matrices
 
@@ -862,6 +893,7 @@ def _build_read_features(
     cuda_device: int,
     gpu_memory_bytes: Optional[int],
     num_workers: int,
+    num_threads: int = 0,
 ) -> "ReadFeatureTable":
     """Per-read features of one contig (see :mod:`baleen.eventalign._features`)."""
     import pysam
@@ -888,7 +920,7 @@ def _build_read_features(
     matrices = _run_chunked_dtw(
         [[block_mean(s, 5) for s in sigs] for (_p, _k, _n, _i, sigs) in position_data],
         use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device,
-        gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers,
+        gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers, num_threads=num_threads,
     )
     d2c = np.full(table.ev_mean.shape, np.nan, dtype=np.float32)
     for (pos, _kmer, nat_names, ivt_names, _sigs), matrix in zip(position_data, matrices):
@@ -1156,6 +1188,7 @@ def _process_contig(
                 cuda_device=cuda_device,
                 gpu_memory_bytes=gpu_memory_bytes,
                 num_workers=num_workers,
+                num_threads=align_threads,
             )
         else:
             all_matrices = [np.zeros((0, 0), dtype=np.float64)] * len(position_data)
@@ -1190,7 +1223,7 @@ def _process_contig(
         features = _build_read_features(
             contig, ref_fasta, native_by_pos, ivt_by_pos, selected_reads, position_data,
             use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device,
-            gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers,
+            gpu_memory_bytes=gpu_memory_bytes, num_workers=num_workers, num_threads=align_threads,
         )
 
     native_depth = native_stats[contig].mean_depth
@@ -1493,9 +1526,9 @@ def run_pipeline(
                 subsample, subsample_n, gpu_memory_limit)
     logger.info("  cleanup_temp=%s  kmer_model=%s  extra_f5c_args=%s",
                 cleanup_temp, kmer_model, extra_f5c_args)
-    logger.info("  DTW backend:  %s  (CUDA=%s, tslearn=%s)",
-                _cuda_dtw.backend(), _cuda_dtw.CUDA_AVAILABLE,
-                _cuda_dtw.TSLEARN_AVAILABLE)
+    from baleen._krill import check_krill
+
+    logger.info("  DTW backend:  krill %s, %s", check_krill(), _dtw.backend())
     logger.info("=" * 60)
 
     # Validate threads parameter
@@ -1905,7 +1938,20 @@ def run_pipeline_streaming(
     if align_threads is None:
         align_threads = max(1, _available_cpus() // max(threads, 1))
 
-    # ---- Step 1: signal backend check ----
+    # ---- Step 1: krill (DTW, and the default signal backend) and f5c ----
+    from baleen.eventalign._krill_backend import check_krill
+
+    logger.info("[Step 1/5] Checking krill availability...")
+    krill_version = check_krill()
+    if use_cuda is True and not _dtw.is_available():
+        raise RuntimeError(
+            "CUDA was requested but GPU DTW is not available: it needs the CUDA build of krill "
+            "(krill==<version>+cu122) and a visible GPU.  Use --no-cuda / use_cuda=False for the CPU."
+        )
+    logger.info(
+        "[Step 1/5] krill version %s OK (DTW backend: %s, align_threads=%d)",
+        krill_version, "cpu" if use_cuda is False else _dtw.backend(), align_threads,
+    )
     f5c_version = ""
     if signal_backend == "f5c":
         logger.info("[Step 1/5] Checking f5c availability...")
@@ -1913,11 +1959,7 @@ def run_pipeline_streaming(
         backend_version = f5c_version
         logger.info("[Step 1/5] f5c version %s OK", f5c_version)
     else:
-        from baleen.eventalign._krill_backend import check_krill
-
-        logger.info("[Step 1/5] Checking krill availability...")
-        backend_version = check_krill()
-        logger.info("[Step 1/5] krill version %s OK (align_threads=%d)", backend_version, align_threads)
+        backend_version = krill_version
 
     # ---- Step 2: Indexing ----
     step_t0 = time.perf_counter()
@@ -2132,6 +2174,7 @@ def run_pipeline_streaming(
         chemistry=chemistry,
         backend_version=backend_version,
         read_model=read_model,
+        dtw_version=f"krill {krill_version}",
     )
     resumed_summaries: list[ContigSummary] = []
     if resume:
@@ -2365,6 +2408,12 @@ def run_pipeline_streaming(
                         cuda_device=device_for_worker[0] if device_for_worker else 0,
                         **worker_kwargs,
                     )
+                except GpuUnusableError:
+                    # No other process to move to: the remaining contigs cannot
+                    # be computed in this run either.
+                    logger.exception("GPU unusable while processing contig %s; stopping", contig)
+                    failed.extend(passed_contigs[contig_idx - 1:])
+                    break
                 except Exception:
                     logger.exception("Worker failed for contig %s", contig)
                     failed.append(contig)

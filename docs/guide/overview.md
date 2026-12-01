@@ -98,9 +98,9 @@ more context.
 
 For every retained position, Baleen computes a **pairwise DTW distance matrix**
 between native and IVT signal segments. DTW (Dynamic Time Warping) is robust to
-the local time-warping inherent in nanopore translocation. The computation runs
-on a [CUDA backend](performance.md#dtw-backend) when available, with an
-automatic `tslearn` CPU fallback.
+the local time-warping inherent in nanopore translocation. The distances are
+computed by krill, on the [GPU](performance.md#dtw-backend) when its CUDA wheel
+and a device are available, otherwise on the CPU.
 
 ### 4. Three-stage hierarchical modification calling
 

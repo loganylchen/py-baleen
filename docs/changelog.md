@@ -49,12 +49,24 @@ behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
   the run still exited 0 with incomplete tables; a worker process that died
   failed every unfinished contig the same way; and one sticky CUDA error made
   the affected worker fail all its later contigs. Now a failed GPU DTW call is
-  retried after a device reset (and on smaller groups of positions), a broken
+  retried (and then tried on smaller groups of positions), a broken
   worker pool is rebuilt and its in-progress contigs are isolated, recovered
   errors are summarised at the end of the log, and if contigs still fail the
   run exits with status 1, writes `failed_contigs.txt` and keeps `per_contig/`
   so that `--resume` recomputes only those. `run_pipeline_streaming` and
   `run_pipeline` raise `ContigFailuresError`.
+
+- **DTW is computed by krill; Baleen no longer has compiled code.** The bundled
+  cuDTW++ extension and the `tslearn` CPU fallback are gone: krill ships the same
+  kernels (GPU distances are bit-identical: 0 differences over 4.3 M real pairs)
+  in a pre-built CUDA wheel, and a multithreaded CPU implementation about 4×
+  faster than the old fallback. Consequences: krill ≥ 0.1.10 is **required** for
+  every run (also with `--signal-backend f5c`); install its `+cu122` wheel for GPU
+  DTW; Python ≥ 3.10; no `nvcc`, `BALEEN_NO_CUDA` or `BALEEN_CUDA_ARCHS`; `tslearn`
+  is no longer a dependency and `numba` is now declared explicitly;
+  `baleen._cuda_dtw` is replaced by `baleen._dtw`. A failed GPU call is retried
+  and split, never silently moved to the CPU; a worker whose GPU has become
+  unusable is replaced.
 
 ### Fixes
 

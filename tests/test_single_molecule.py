@@ -298,14 +298,14 @@ class TestIntegratedPipeline:
         args = (p["native_bam"], None, p["native_blow5"], p["ivt_bam"], None, p["ivt_blow5"], p["ref"])
         # Record every DTW call: the raw-sample pass of the DTW / HMM model must not run,
         # only the block-mean pass (signals 5x shorter than the raw windows).
-        real_dtw = _pipeline._cuda_dtw.dtw_multi_position_pairwise
+        real_dtw = _pipeline._dtw.dtw_multi_position_pairwise
         dtw_lengths: list[int] = []
 
         def spy(position_signals, **kw):
             dtw_lengths.extend(len(x) for sigs in position_signals for x in sigs)
             return real_dtw(position_signals, **kw)
 
-        monkeypatch.setattr(_pipeline._cuda_dtw, "dtw_multi_position_pairwise", spy)
+        monkeypatch.setattr(_pipeline._dtw, "dtw_multi_position_pairwise", spy)
         outputs, meta = _pipeline.run_pipeline_streaming(*args, **kwargs)
         lines = (out_dir / "site_results.tsv").read_text().splitlines()
         header = lines[0].split("\t")

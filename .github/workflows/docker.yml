@@ -9,12 +9,10 @@ on:
 
 jobs:
   test:
-    # Pinned: setup-python has no Python 3.9 build for ubuntu-latest (26.04).
-    # Move back to ubuntu-latest once 3.9 leaves the matrix.
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
+        python-version: ["3.10", "3.11", "3.12"]
 
     steps:
       - name: Checkout
@@ -27,15 +25,12 @@ jobs:
 
       - name: Install and test
         run: |
-          # CPU-only build (no nvcc on the runner); f5c is mocked in the tests,
-          # so no f5c binary is required here.
-          BALEEN_NO_CUDA=1 pip install ".[test]"
-          # krill (default signal backend) ships wheels for Python >= 3.10 only,
-          # from its own index; on 3.9 the krill tests use a fake aligner only.
-          if python -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
-            pip install "krill==0.1.8" --no-deps \
-              --index-url https://loganylchen.github.io/krill-dist/simple/
-          fi
+          # f5c is mocked in the tests, so no f5c binary is required here.
+          pip install ".[test]"
+          # krill (signal alignment and DTW; CPU wheel) comes from its own index:
+          # the PyPI package of that name is an unrelated project.
+          pip install "krill==0.1.10" --no-deps \
+            --index-url https://loganylchen.github.io/krill-dist/simple/
           pytest
 
   # Both images live in a single repository `py-baleen`; the variant is a tag

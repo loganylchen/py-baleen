@@ -1,12 +1,12 @@
-# GPU development image: CUDA toolkit (nvcc, compute-sanitizer) + baleen's
-# Python deps, with the source tree mounted at /work rather than copied in.
+# GPU development image: baleen's Python deps and krill's CUDA wheel, with the
+# source tree mounted at /work rather than copied in.  Baleen itself is pure
+# Python, so there is nothing to build.
 #
 #   docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) \
 #       -t py-baleen-gpu-dev -f .docker/Dockerfile.gpu-dev .docker
 #   docker run --rm --gpus all -u $(id -u):$(id -g) -v "$PWD":/work -w /work \
-#       py-baleen-gpu-dev sh -c \
-#       'BALEEN_CUDA_ARCHS=native python3 setup.py build_ext --inplace && pytest'
-FROM nvidia/cuda:12.2.2-devel-ubuntu22.04
+#       py-baleen-gpu-dev python3 -m pytest -p no:cacheprovider
+FROM nvidia/cuda:12.2.2-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -15,11 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential zlib1g-dev libhdf5-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# krill comes from its own index (the PyPI "krill" is an unrelated package).
 RUN pip3 install --no-cache-dir \
-    "numpy>=1.24" "scipy>=1.9" "tslearn>=0.6" "pysam>=0.21" "tqdm>=4.60" \
+    "numpy>=1.24" "scipy>=1.9" "numba>=0.57" "pysam>=0.21" "tqdm>=4.60" \
     "pandas>=1.5" pyslow5 "pytest>=7.0" "setuptools>=64" wheel \
-    && pip3 install --no-cache-dir "krill==0.1.8" --no-deps \
-        --index-url https://loganylchen.github.io/krill-dist/simple/
+    && pip3 install --no-cache-dir "krill==0.1.10+cu122" --no-deps \
+        --index-url https://loganylchen.github.io/krill-dist/cu122/simple/
 
 ARG UID=1000
 ARG GID=1000

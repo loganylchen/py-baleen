@@ -55,7 +55,7 @@ baleen aggregate --help
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--cuda [DEVICES]` | auto-detect | CUDA device(s): `0`, `0,1`, `0-3`, or `all`. |
-| `--no-cuda` | off | Force the CPU (`tslearn`) backend. |
+| `--no-cuda` | off | Force the CPU DTW backend. |
 | `--gpu-memory-limit BYTES` | auto-detect | GPU memory budget for concurrent DTW workers. |
 
 ### Signal alignment and read model
@@ -120,8 +120,7 @@ baleen run \
 
 `baleen run` exits with status **0** only when every contig was processed.
 
-- A GPU DTW call that fails is retried after a device reset, then on smaller
-  groups of positions. A worker process that dies (segmentation fault,
+- A GPU DTW call that fails is retried, then on smaller groups of positions. A worker process that dies (segmentation fault,
   out-of-memory kill) makes Baleen rebuild its worker pool; the contigs that were
   in progress are then run one at a time, so a contig that kills its worker
   again is identified and given up while the others complete. Recovered errors

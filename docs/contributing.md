@@ -9,8 +9,9 @@ commit conventions.
 git clone https://github.com/loganylchen/py-baleen.git
 cd py-baleen
 
-# Editable install with test deps (CPU-only build is fastest for iterating)
-BALEEN_NO_CUDA=1 pip install -e ".[test]"
+# Editable install with test deps, then krill from its own index (CPU wheel)
+pip install -e ".[test]"
+pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/
 ```
 
 For docs work, add the docs extra:
@@ -31,8 +32,8 @@ pytest tests/test_dtw.py
 pytest tests/test_dtw.py::test_dtw_distance_basic -v
 ```
 
-CI runs the suite on Python 3.9, 3.10, and 3.11 with a CPU-only build
-(`BALEEN_NO_CUDA=1`). Make sure `pytest` passes locally before opening a PR.
+CI runs the suite on Python 3.10, 3.11 and 3.12 with krill's CPU wheel; the GPU
+tests are skipped there and run in `.docker/Dockerfile.gpu-dev` with `--gpus all`. Make sure `pytest` passes locally before opening a PR.
 
 ## Benchmarks
 
@@ -66,18 +67,18 @@ Baleen uses [Conventional Commits](https://www.conventionalcommits.org/):
 
 A `!` after the type (e.g. `feat(filter)!:`) marks a breaking change.
 
-## CUDA notes
+## DTW
 
-The CUDA kernel is **FP32-only** by design (FP16 cripples Pascal consumer GPUs).
-If you touch the DTW kernel, verify any "skip work" optimisation actually reduces
-thread count or diagonal count — setting cells to infinity in place is pure
-overhead. See [Performance & Scaling](guide/performance.md#cuda-kernel-characteristics).
+Baleen has no DTW code of its own: `baleen/_dtw.py` calls krill, on the GPU or
+the CPU. Changes to the kernels belong in krill; `tests/test_dtw_accuracy.py`
+checks every backend against an independent reference implementation.
 
 ## Project layout
 
 ```
 baleen/
-├── _cuda_dtw/        # CUDA DTW + CPU fallback
+├── _dtw.py           # DTW distances (computed by krill)
+├── _krill.py         # locating / checking krill
 └── eventalign/       # pipeline, BAM/signal/f5c IO, hierarchical model, HMM training
 tests/                # pytest suite
 benchmarks/           # bench.py harness

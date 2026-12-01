@@ -30,9 +30,9 @@ per-site modification probabilities.
 
 ## Key features
 
-- **CUDA-accelerated DTW** — a batched multi-position GPU kernel processes all
-  positions of a contig in a single launch with concurrent CUDA streams.
-  Automatic CPU fallback via `tslearn` when no GPU is available.
+- **GPU DTW** — cuDTW++ kernels (through krill's CUDA wheel) process all
+  positions of a contig in batched multi-position calls with concurrent CUDA
+  streams. A multithreaded CPU backend is always available.
 - **Integrated single-molecule model (default for RNA002)** — signal level,
   denoised DTW and base-calling evidence in one per-read model, with a
   calibrated combined site test.
