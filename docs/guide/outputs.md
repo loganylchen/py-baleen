@@ -10,6 +10,11 @@ A run produces two primary artifacts in the output directory:
 A `per_contig/` directory of intermediate slices is also written during the run
 and removed on completion unless you pass `--keep-intermediate`.
 
+If some contigs could not be processed, the run exits with status 1, the two
+files above cover only the other contigs, `failed_contigs.txt` lists the failed
+ones and `per_contig/` is kept for `--resume` (see
+[CLI › Errors and exit status](cli.md#errors-and-exit-status)).
+
 ## `site_results.tsv` { #site_results-tsv }
 
 One row per tested genomic position. The table below describes the DTW/HMM

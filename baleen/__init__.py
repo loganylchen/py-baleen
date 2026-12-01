@@ -1,6 +1,7 @@
 """Baleen: CUDA-accelerated DTW and nanopore signal analysis pipeline."""
 
 from baleen.eventalign import (
+    ContigFailuresError,
     aggregate_all,
     compute_sequential_modification_probabilities,
     load_hmm_params,
@@ -18,6 +19,7 @@ from baleen.eventalign import (
 __all__ = [
     "run_pipeline",
     "run_pipeline_streaming",
+    "ContigFailuresError",
     "save_results",
     "load_results",
     "compute_sequential_modification_probabilities",

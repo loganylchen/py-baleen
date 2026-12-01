@@ -44,6 +44,18 @@ behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
   `--align-threads`. With `--signal-backend f5c` on RNA004 data, `--pore rna004`
   is now passed to f5c.
 
+- **Failures are no longer silent.** Previously a contig whose worker raised
+  (for example a CUDA error in DTW) was dropped with an `ERROR` log line and
+  the run still exited 0 with incomplete tables; a worker process that died
+  failed every unfinished contig the same way; and one sticky CUDA error made
+  the affected worker fail all its later contigs. Now a failed GPU DTW call is
+  retried after a device reset (and on smaller groups of positions), a broken
+  worker pool is rebuilt and its in-progress contigs are isolated, recovered
+  errors are summarised at the end of the log, and if contigs still fail the
+  run exits with status 1, writes `failed_contigs.txt` and keeps `per_contig/`
+  so that `--resume` recomputes only those. `run_pipeline_streaming` and
+  `run_pipeline` raise `ContigFailuresError`.
+
 ### Fixes
 
 - The documentation gave `position` as 0-based; it is 1-based (the centre of the
