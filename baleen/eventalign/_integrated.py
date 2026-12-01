@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MODEL_VERSION = "sm-2"  # sm-2: site gate from the combined statistic instead of sqrt(LLR)
+MODEL_VERSION = "sm-3"  # sm-2: site gate from the combined statistic; sm-3: its lfdr curve made robust
 # Layout of the raw per-contig files; part of the resume fingerprint, so a
 # run started with another layout is rejected before any contig is processed.
 RAW_FORMAT_VERSION = 2

@@ -10,6 +10,7 @@ from scipy.stats import kstest
 
 from baleen.eventalign._calibration import (
     Calibration,
+    _non_increasing,
     apply_calibration,
     benjamini_hochberg,
     fit_calibration,
@@ -215,7 +216,7 @@ class TestCalibration:
         zf, zd, ze = (rng.normal(0, 1.5, n) for _ in range(3))
         cal = fit_calibration(llr, mp, zf, zd, ze)
         assert cal.mode == "empirical" and cal.lfdr_grid
-        assert (cal.n_sites, cal.n_fitted) == (n, fitted)
+        assert (cal.n_sites, cal.n_fitted, cal.n_reference) == (n, fitted, n)
         assert cal.meanpost_center == (0.0, 0.1)          # too few fits: fixed centre for that component
         assert cal.combined_null[1] > 1.2                 # the inflated spread is learned from the data
         few = fit_calibration(llr[:100], mp[:100], zf[:100], zd[:100], ze[:100])
@@ -259,6 +260,59 @@ class TestCalibration:
         assert np.median(base["p_site"][:k]) > 0.99
         assert np.median(out["p_site"][:k]) > 0.99
         assert out["p_site"][-1] == pytest.approx(1.0)
+
+    def test_shallow_sites_do_not_open_the_gate(self) -> None:
+        # A large run: most sites have a mixture fit; some are too shallow for anything but the error
+        # test, and many of those score exactly 0 (no base-calling error in either sample).
+        rng = np.random.default_rng(12)
+        n, shallow, k = 200_000, 20_000, 300
+        mp = rng.normal(0, 0.05, n)
+        zf, zd, ze = (rng.normal(0, 1, n) for _ in range(3))
+        llr = rng.chisquare(3, n)
+        for z in (zf, zd, ze):
+            z[:k] += 4.0
+        mp[:k] += 0.4
+        for a in (mp, zf, zd, llr):
+            a[-shallow:] = np.nan
+        ze[-shallow:] = np.where(rng.random(shallow) < 0.7, 0.0, np.round(rng.normal(0, 1, shallow), 1))
+        cal = fit_calibration(llr, mp, zf, zd, ze)
+        out = apply_calibration(cal, llr, mp, zf, zd, ze)
+        assert (cal.n_sites, cal.n_fitted, cal.n_reference) == (n, n - shallow, n - shallow)
+        ordinary = slice(k, n - shallow)
+        assert np.mean(out["p_site"][ordinary] > 0.5) < 0.001
+        assert out["p_site"][ordinary].mean() < 0.01
+        assert np.mean(out["p_site"][-shallow:] > 0.5) < 0.001
+        assert np.median(out["p_site"][:k]) > 0.9
+        # null, p-values and gate of the other sites do not depend on how many shallow sites the run has
+        keep = slice(0, n - shallow)
+        alone = fit_calibration(llr[keep], mp[keep], zf[keep], zd[keep], ze[keep])
+        assert cal.combined_null == pytest.approx(alone.combined_null)
+        np.testing.assert_allclose(cal.lfdr_values, alone.lfdr_values)
+        ref = apply_calibration(alone, llr[keep], mp[keep], zf[keep], zd[keep], ze[keep])
+        np.testing.assert_allclose(out["pvalue"][keep], ref["pvalue"])
+        np.testing.assert_allclose(out["p_site"][keep], ref["p_site"])
+
+    def test_a_pile_up_above_the_centre_is_not_carried_to_higher_scores(self) -> None:
+        # no mixture fits at all, so every scored site shapes the curve, including a pile-up
+        rng = np.random.default_rng(13)
+        n = 100_000
+        nan = np.full(n, np.nan)
+        z = rng.normal(0, 1, n)
+        z[: n // 20] = 0.3
+        cal = fit_calibration(nan, nan, nan, nan, z)
+        assert cal.mode == "empirical"
+        out = apply_calibration(cal, nan, nan, nan, nan, z)
+        assert np.mean(out["p_site"] > 0.5) < 0.005
+        assert out["p_site"][(z > 0.5) & (z < 2.0)].max() < 0.3
+
+    def test_non_increasing_fit(self) -> None:
+        fit = _non_increasing(np.array([1.0, 0.4, 1.0, 1.0, 0.2, 0.3, 0.0]), np.ones(7))
+        np.testing.assert_allclose(fit, [1.0, 0.8, 0.8, 0.8, 0.25, 0.25, 0.0])
+        assert (np.diff(fit) <= 0).all()
+        # weights: a heavy point moves its block more; points without weight follow their neighbours
+        np.testing.assert_allclose(_non_increasing(np.array([0.2, 1.0]), np.array([3.0, 1.0])), [0.4, 0.4])
+        np.testing.assert_allclose(_non_increasing(np.array([0.3, 1.0, 1.0]), np.array([1.0, 0.0, 0.0])), [0.3, 0.3, 0.3])
+        np.testing.assert_allclose(_non_increasing(np.array([0.3, 1.0]), np.zeros(2)), [1.0, 1.0])
 
     def test_missing_components(self) -> None:
         cal = fit_calibration(np.ones(10), np.zeros(10), np.zeros(10), np.zeros(10), np.zeros(10))
@@ -336,7 +390,7 @@ class TestIntegratedPipeline:
         assert (no_bam / "site_results.tsv").read_text() == (out_dir / "site_results.tsv").read_text()
         assert not (no_bam / "read_results.bam").exists()
         cal = json.loads((out_dir / "calibration.json").read_text())
-        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-2"  # tiny run
+        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-3"  # tiny run
         with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
             tagged = [a for a in bam.fetch() if a.has_tag("ML")]
         assert tagged

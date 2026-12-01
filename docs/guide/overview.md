@@ -37,8 +37,10 @@ reference through the BAM, without FASTQ or temporary files; **f5c** runs
    in mean posterior, a signal-level distance test, a DTW distance test and a
    base-calling error test. They are combined into one z-score.
 4. **Calibration.** Most sites of a run are unmodified, so the null of the
-   combined score is estimated from the run itself. This gives `pvalue` / `padj`
-   and, through the local false-discovery rate, P(site modified).
+   combined score is estimated from the run itself — on the sites with enough
+   reads for the mixture fit; shallower sites are scored against it but do not
+   shape it. This gives `pvalue` / `padj` and, through the local
+   false-discovery rate, P(site modified).
 5. **Read calls.** P(read modified) = P(site modified) × P(read modified | site
    modified), written to the mod-BAM; the site table reports the same model
    (see [Outputs](outputs.md#site_results-integrated)).
