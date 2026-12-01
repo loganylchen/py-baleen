@@ -1,7 +1,13 @@
 """Run-level calibration of the integrated site statistics.
 
-Fitted once over all sites of a run (most sites are unmodified, which is
-what makes an empirical null possible):
+Fitted once per run (most sites are unmodified, which is what makes an
+empirical null possible).  The null and the gate are estimated on the
+*reference sites*: those where the single-molecule mixture was fitted, i.e.
+with enough reads for all four tests and for read calls.  Shallower sites
+are scored against the same null but do not shape it: they are tested on
+fewer reads and components, many of them score exactly 0, and a
+transcriptome-wide run has a great many of them.  (When a run has too few
+fitted sites, all scored sites are the reference.)
 
 - **combined statistic**: the read-posterior difference is robustly
   standardised across sites (median / MAD) and combined with the all-read
@@ -13,12 +19,22 @@ what makes an empirical null possible):
 - **site gate**: the local false-discovery rate of the calibrated combined
   statistic gives ``P(site modified) = 1 - lfdr``, so the gate and
   ``pvalue`` / ``padj`` are two readings of the same test.  Read calls are
-  ``P(site modified) * P(read modified | site modified)``.
+  ``P(site modified) * P(read modified | site modified)``.  The lfdr curve
+  uses a kernel no narrower than ``_MIN_BANDWIDTH`` and is made
+  non-increasing by isotonic regression.
 
   (Up to model version ``sm-1`` the gate was the lfdr of ``sqrt(LLR)`` of
   the mixture model.  Its null has a heavy right tail that central matching
   does not capture: in runs without any modification 6-10% of the sites got
-  ``P(site modified) > 0.5``, against 0.5% with the combined statistic.)
+  ``P(site modified) > 0.5``, against 0.5% with the combined statistic.
+  In ``sm-2`` the null and the curve were estimated on all scored sites and
+  the curve was made monotone with a running minimum.  In a
+  transcriptome-wide run 4% of the sites are too shallow for any test and
+  score exactly 0; that pile-up, resolved by the narrow kernel of a large
+  run, dipped the curve just above the null centre and the running minimum
+  carried the dip to every higher score: 43% of the sites got
+  ``P(site modified) > 0.5``.  The shallow sites also narrowed the null by
+  3%, which made the p-values of the other sites too small.)
 
 When a run has too few scored sites for an empirical null, fixed constants
 are used instead (``calibration_mode = "fallback"``).
@@ -63,6 +79,14 @@ _LFDR_GRID = 2000
 # so that a few extreme sites cannot stretch the grid and blur it where the
 # other sites are.  Below the range the lfdr is 1, above it 0.
 _LFDR_RANGE = (-8.0, 12.0)
+# Kernel bandwidth floor, in null standard deviations.  The rule-of-thumb
+# bandwidth shrinks with the number of sites; below this the curve would
+# resolve structure finer than the test itself (repeated or quantised
+# scores), which says nothing about modification.
+_MIN_BANDWIDTH = 0.1
+# The kernel estimate is computed from counts on a lattice this many times
+# finer than the bandwidth (its cost then does not grow with the run).
+_BINS_PER_BANDWIDTH = 50
 
 
 def null_fit(values: NDArray[np.float64]) -> tuple[float, float]:
@@ -79,20 +103,51 @@ def null_fit(values: NDArray[np.float64]) -> tuple[float, float]:
     return float(m), float(s)
 
 
+def _non_increasing(values: NDArray[np.float64], weights: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Weighted least-squares non-increasing fit to ``values`` (pool adjacent violators).
+
+    A stretch that rises is replaced by its weighted mean, so a local dip
+    is shared with the values after it instead of being carried over to all
+    of them, as a running minimum would do.
+    """
+    means: list[float] = []
+    wsum: list[float] = []
+    size: list[int] = []
+    for v, w in zip(values.tolist(), weights.tolist()):
+        means.append(v)
+        wsum.append(w)
+        size.append(1)
+        while len(means) > 1 and means[-2] < means[-1]:
+            v1, w1, n1 = means.pop(), wsum.pop(), size.pop()
+            total = wsum[-1] + w1
+            means[-1] = (means[-1] * wsum[-1] + v1 * w1) / total if total > 0 else max(means[-1], v1)
+            wsum[-1] = total
+            size[-1] += n1
+    return np.repeat(means, size)
+
+
 def _lfdr_curve(z: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Grid and monotone local fdr for null-standardised scores ``z``."""
     iqr = (np.quantile(z, 0.75) - np.quantile(z, 0.25)) / 1.34
     spread = min(z.std(), iqr) if iqr > 0 else z.std()
-    bw = 0.9 * max(spread, 1e-3) * len(z) ** -0.2
+    bw = max(0.9 * max(spread, 1e-3) * len(z) ** -0.2, _MIN_BANDWIDTH)
     grid = np.linspace(*_LFDR_RANGE, _LFDR_GRID)
+    step = bw / _BINS_PER_BANDWIDTH
+    low = _LFDR_RANGE[0] - 6.0 * bw  # scores further out do not reach the grid
+    n_bins = int(np.ceil((_LFDR_RANGE[1] + 6.0 * bw - low) / step))
+    index = np.floor((z - low) / step)
+    counts = np.bincount(index[(index >= 0) & (index < n_bins)].astype(np.int64), minlength=n_bins)
+    filled = np.flatnonzero(counts)
     dens = np.zeros(len(grid))
-    for chunk in np.array_split(z, max(1, len(z) // 5000)):
-        dens += np.exp(-0.5 * ((grid[:, None] - chunk[None, :]) / bw) ** 2).sum(1)
+    for chunk in np.array_split(filled, max(1, len(filled) // 2000)):
+        centres = low + (chunk + 0.5) * step
+        dens += np.exp(-0.5 * ((grid[:, None] - centres[None, :]) / bw) ** 2) @ counts[chunk]
     dens /= len(z) * bw * np.sqrt(2 * np.pi)
     pi0 = float(np.clip(np.mean(np.abs(z) < 1) / (norm.cdf(1) - norm.cdf(-1)), 0.5, 1.0))
     lfdr = np.clip(pi0 * norm.pdf(grid) / np.maximum(dens, 1e-300), 0.0, 1.0)
     right = grid >= 0
-    lfdr[right] = np.minimum.accumulate(lfdr[right])  # non-increasing above the null centre
+    # non-increasing above the null centre; each grid point weighs as many sites as it stands for
+    lfdr[right] = _non_increasing(lfdr[right], dens[right])
     lfdr[~right] = 1.0
     return grid, lfdr
 
@@ -117,7 +172,7 @@ class Calibration:
 
     mode: str
     n_sites: int
-    """Sites with a finite combined statistic (those that enter the calibration)."""
+    """Sites with a finite combined statistic (those that get a p-value)."""
     n_fitted: int
     """Sites where the single-molecule mixture could be fitted."""
     combined_null: tuple[float, float]
@@ -125,6 +180,8 @@ class Calibration:
     lfdr_grid: list[float] = field(default_factory=list)
     lfdr_values: list[float] = field(default_factory=list)
     correlation: float = COMPONENT_CORRELATION
+    n_reference: int = 0
+    """Sites the empirical null and the lfdr curve were estimated on (0 in fallback mode)."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -210,18 +267,22 @@ def fit_calibration(
     cal = Calibration(mode="fallback", n_sites=0, n_fitted=n_fitted,
                       combined_null=_FALLBACK_COMBINED, meanpost_center=center)
     comb = cal.combined_z(mp, z_feat, z_dtw, z_err)
-    comb_ok = comb[np.isfinite(comb)]
-    cal.n_sites = len(comb_ok)
-    if len(comb_ok) < min_sites:
+    scored = np.isfinite(comb)
+    cal.n_sites = int(scored.sum())
+    reference = comb[scored & np.isfinite(mp)]
+    if len(reference) < min_sites:
+        reference = comb[scored]
+    if len(reference) < min_sites:
         return cal
-    if len(np.unique(np.quantile(comb_ok, _NULL_QUANTILES))) < _MIN_DISTINCT_QUANTILES:
+    if len(np.unique(np.quantile(reference, _NULL_QUANTILES))) < _MIN_DISTINCT_QUANTILES:
         return cal  # tied scores: the central quantiles do not resolve a null
-    null = null_fit(comb_ok)
+    null = null_fit(reference)
     if not (np.isfinite(null[0]) and np.isfinite(null[1]) and null[1] > 0):
         return cal
     cal.mode = "empirical"
     cal.combined_null = null
-    grid, lfdr = _lfdr_curve((comb_ok - null[0]) / null[1])
+    cal.n_reference = len(reference)
+    grid, lfdr = _lfdr_curve((reference - null[0]) / null[1])
     cal.lfdr_grid, cal.lfdr_values = grid.tolist(), lfdr.tolist()
     return cal
 
