@@ -388,6 +388,16 @@ class TestMain:
         output = (captured.err + captured.out).lower()
         assert "usage:" in output
 
+    def test_failed_contigs_give_exit_code_1(self, sample_args_run, tmp_path):
+        from baleen.eventalign import ContigFailuresError
+
+        sample_args_run.output_dir = str(tmp_path / "out")
+        with patch("baleen.cli._validate_input_files"), \
+             patch("baleen.cli.run_pipeline_streaming", side_effect=ContigFailuresError(["c2"], "1 of 4 contig(s) failed")):
+            with pytest.raises(SystemExit) as exit_info:
+                _cmd_run(sample_args_run)
+        assert exit_info.value.code == 1
+
     @patch("baleen.cli._cmd_run")
     def test_main_dispatches_run(self, mock_cmd_run):
         """Test that main dispatches to run sub-command."""

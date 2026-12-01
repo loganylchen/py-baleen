@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 from baleen.eventalign import (
+    ContigFailuresError,
     aggregate_all,
     compute_sequential_modification_probabilities,
     load_hmm_params,
@@ -369,43 +370,49 @@ def _cmd_run(args: argparse.Namespace) -> None:
                     f5c_threads, args.threads)
 
     # Run streaming pipeline (DTW → HMM → aggregation fused per contig)
-    output_paths, metadata = run_pipeline_streaming(
-        native_bam=args.native_bam,
-        native_fastq=args.native_fastq,
-        native_blow5=args.native_blow5,
-        ivt_bam=args.ivt_bam,
-        ivt_fastq=args.ivt_fastq,
-        ivt_blow5=args.ivt_blow5,
-        ref_fasta=args.ref,
-        min_depth=args.min_depth,
-        depth_mode=args.depth_mode,
-        cuda_devices=cuda_devices,
-        padding=args.padding,
-        output_dir=output_dir,
-        cleanup_temp=not args.keep_temp,
-        rna=not args.no_rna,
-        kmer_model=args.kmer_model,
-        extra_f5c_args=extra_f5c_args,
-        min_mapq=args.min_mapq,
-        primary_only=not args.no_primary_only,
-        threads=args.threads,
-        run_hmm=not args.no_hmm,
-        hmm_params=hmm_params,
-        target_contigs=target_contigs,
-        keep_intermediate=args.keep_intermediate,
-        gpu_memory_limit=args.gpu_memory_limit,
-        subsample=not args.no_subsample,
-        subsample_n=args.subsample_n,
-        legacy_scoring=args.legacy_scoring,
-        mod_threshold=args.mod_threshold,
-        write_bam=not args.no_read_bam,
-        resume=args.resume,
-        read_intersection=not args.no_read_intersection,
-        signal_backend=args.signal_backend,
-        chemistry=args.chemistry,
-        align_threads=args.align_threads,
-        read_model=args.read_model,
-    )
+    try:
+        output_paths, metadata = run_pipeline_streaming(
+            native_bam=args.native_bam,
+            native_fastq=args.native_fastq,
+            native_blow5=args.native_blow5,
+            ivt_bam=args.ivt_bam,
+            ivt_fastq=args.ivt_fastq,
+            ivt_blow5=args.ivt_blow5,
+            ref_fasta=args.ref,
+            min_depth=args.min_depth,
+            depth_mode=args.depth_mode,
+            cuda_devices=cuda_devices,
+            padding=args.padding,
+            output_dir=output_dir,
+            cleanup_temp=not args.keep_temp,
+            rna=not args.no_rna,
+            kmer_model=args.kmer_model,
+            extra_f5c_args=extra_f5c_args,
+            min_mapq=args.min_mapq,
+            primary_only=not args.no_primary_only,
+            threads=args.threads,
+            run_hmm=not args.no_hmm,
+            hmm_params=hmm_params,
+            target_contigs=target_contigs,
+            keep_intermediate=args.keep_intermediate,
+            gpu_memory_limit=args.gpu_memory_limit,
+            subsample=not args.no_subsample,
+            subsample_n=args.subsample_n,
+            legacy_scoring=args.legacy_scoring,
+            mod_threshold=args.mod_threshold,
+            write_bam=not args.no_read_bam,
+            resume=args.resume,
+            read_intersection=not args.no_read_intersection,
+            signal_backend=args.signal_backend,
+            chemistry=args.chemistry,
+            align_threads=args.align_threads,
+            read_model=args.read_model,
+        )
+    except ContigFailuresError as exc:
+        logger.error("=" * 60)
+        logger.error("RUN INCOMPLETE: %s", exc)
+        logger.error("=" * 60)
+        sys.exit(1)
 
     tsv_path = output_paths["site_tsv"]
     bam_path = output_paths.get("read_bam")
@@ -422,6 +429,11 @@ def _cmd_run(args: argparse.Namespace) -> None:
         logger.info("  Read results:      %s", bam_path)
     if args.keep_intermediate:
         logger.info("  Intermediate:      %s", output_dir / "intermediate")
+    if output_paths.get("n_dtw_recoveries") or output_paths.get("n_pool_restarts"):
+        logger.warning(
+            "  Recovered errors:  %d GPU DTW error(s) retried, %d worker-pool restart(s) — results complete",
+            output_paths.get("n_dtw_recoveries", 0), output_paths.get("n_pool_restarts", 0),
+        )
     logger.info("=" * 60)
 
 

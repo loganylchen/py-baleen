@@ -309,26 +309,29 @@ def test_real_krill_smoke(tmp_path: Path) -> None:
 class TestStreamingPipelineWithKrill:
     """run_pipeline_streaming end to end on synthetic files with the fake aligner."""
 
-    def _make_inputs(self, tmp_path: Path, n_reads: int = 6) -> dict[str, Path]:
+    def _make_inputs(self, tmp_path: Path, n_reads: int = 6, contigs: tuple[str, ...] = ("ctg",)) -> dict[str, Path]:
+        """Synthetic native / IVT inputs; every contig has the same sequence and ``n_reads`` reads."""
         ref = tmp_path / "ref.fa"
-        ref.write_text(f">ctg\n{REF}\n")
-        header = {"HD": {"VN": "1.0", "SO": "coordinate"}, "SQ": [{"SN": "ctg", "LN": len(REF)}]}
+        ref.write_text("".join(f">{c}\n{REF}\n" for c in contigs))
+        header = {"HD": {"VN": "1.0", "SO": "coordinate"}, "SQ": [{"SN": c, "LN": len(REF)} for c in contigs]}
         paths: dict[str, Path] = {"ref": ref}
         rng = np.random.default_rng(1)
         for cond in ("native", "ivt"):
-            seqs = {f"{cond}{i}": (5 + i, REF[5 + i:65 + i]) for i in range(n_reads)}
+            # read name -> (contig index, start, sequence); single-contig names stay "<cond><i>"
+            seqs = {(f"{cond}{i}" if len(contigs) == 1 else f"{cond}_{c}_{i}"): (ci, 5 + i, REF[5 + i:65 + i])
+                    for ci, c in enumerate(contigs) for i in range(n_reads)}
             bam = tmp_path / f"{cond}.bam"
             with pysam.AlignmentFile(str(bam), "wb", header=header) as out:
-                for name, (start, seq) in sorted(seqs.items(), key=lambda kv: kv[1][0]):
+                for name, (ci, start, seq) in sorted(seqs.items(), key=lambda kv: kv[1][:2]):
                     a = pysam.AlignedSegment(out.header)
                     a.query_name, a.query_sequence, a.flag = name, seq, 0
-                    a.reference_id, a.reference_start, a.mapping_quality = 0, start, 60
+                    a.reference_id, a.reference_start, a.mapping_quality = ci, start, 60
                     a.cigarstring = f"{len(seq)}M"
                     a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
                     out.write(a)
             pysam.index(str(bam))
             shift = 15 if cond == "native" else 0
-            sigs = {n: (rng.normal(500 + shift, 20, len(s) * W)).astype(np.int16) for n, (_, s) in seqs.items()}
+            sigs = {n: (rng.normal(500 + shift, 20, len(s) * W)).astype(np.int16) for n, (_, _start, s) in seqs.items()}
             paths[f"{cond}_bam"] = bam
             paths[f"{cond}_blow5"] = _write_blow5(tmp_path / f"{cond}.blow5", sigs)
         return paths
@@ -406,7 +409,7 @@ class TestBackendInputHandling:
 
         def fake_worker(**kwargs: Any) -> Any:
             calls.append(kwargs["extra_f5c_args"])
-            raise _Stop  # the pipeline logs worker failures and carries on
+            raise _Stop  # the contig fails: the run ends with ContigFailuresError
 
         monkeypatch.setattr(_f5c, "check_f5c", lambda: "1.6")
         monkeypatch.setattr(_f5c, "index_fastq_blow5", lambda fq, b5: None)
@@ -415,28 +418,31 @@ class TestBackendInputHandling:
         p = TestStreamingPipelineWithKrill()._make_inputs(tmp_path)
         fq = tmp_path / "x.fq"
         fq.write_text("")
-        _pipeline.run_pipeline_streaming(
-            p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
-            output_dir=tmp_path / "out", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
-            write_bam=False, signal_backend="f5c", chemistry="rna004", read_intersection=False,
-        )
+        with pytest.raises(_pipeline.ContigFailuresError):
+            _pipeline.run_pipeline_streaming(
+                p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
+                output_dir=tmp_path / "out", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
+                write_bam=False, signal_backend="f5c", chemistry="rna004", read_intersection=False,
+            )
         assert calls and calls[0][-2:] == ["--pore", "rna004"]
 
         # An explicit pore (either spelling) is respected.
         calls.clear()
-        _pipeline.run_pipeline_streaming(
-            p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
-            output_dir=tmp_path / "out2", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
-            write_bam=False, signal_backend="f5c", chemistry="rna004", read_intersection=False,
-            extra_f5c_args=["--pore=r9"],
-        )
+        with pytest.raises(_pipeline.ContigFailuresError):
+            _pipeline.run_pipeline_streaming(
+                p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
+                output_dir=tmp_path / "out2", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
+                write_bam=False, signal_backend="f5c", chemistry="rna004", read_intersection=False,
+                extra_f5c_args=["--pore=r9"],
+            )
         assert calls[0] == ["--pore=r9"]
 
         # DNA mode skips direct-RNA chemistry detection entirely.
         calls.clear()
-        _, meta = _pipeline.run_pipeline_streaming(
-            p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
-            output_dir=tmp_path / "out3", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
-            write_bam=False, signal_backend="f5c", rna=False, read_intersection=False,
-        )
-        assert meta.chemistry is None and calls[0] in (None, [])
+        with pytest.raises(_pipeline.ContigFailuresError) as err:
+            _pipeline.run_pipeline_streaming(
+                p["native_bam"], fq, p["native_blow5"], p["ivt_bam"], fq, p["ivt_blow5"], p["ref"],
+                output_dir=tmp_path / "out3", min_depth=1, min_mapq=0, use_cuda=False, threads=1,
+                write_bam=False, signal_backend="f5c", rna=False, read_intersection=False,
+            )
+        assert err.value.metadata.chemistry is None and calls[0] in (None, [])

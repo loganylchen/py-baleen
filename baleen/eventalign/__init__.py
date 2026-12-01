@@ -36,6 +36,7 @@ from baleen.eventalign._bam import (
     FilterReason,
 )
 from baleen.eventalign._pipeline import (
+    ContigFailuresError,
     ContigResult,
     ContigSummary,
     PipelineMetadata,
@@ -95,6 +96,7 @@ __all__ = [
     "save_results",
     "load_results",
     "PositionResult",
+    "ContigFailuresError",
     "ContigResult",
     "PipelineMetadata",
     "ContigStats",

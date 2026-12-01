@@ -116,6 +116,25 @@ baleen run \
     --ref ref.fa -o results/
 ```
 
+### Errors and exit status
+
+`baleen run` exits with status **0** only when every contig was processed.
+
+- A GPU DTW call that fails is retried after a device reset, then on smaller
+  groups of positions. A worker process that dies (segmentation fault,
+  out-of-memory kill) makes Baleen rebuild its worker pool; the contigs that were
+  in progress are then run one at a time, so a contig that kills its worker
+  again is identified and given up while the others complete. Recovered errors
+  are summarised in a `WARNING` at the end of the log; the results are complete.
+- If contigs still fail, the run finishes the others, writes its outputs
+  (**partial**), lists the failed contigs in `failed_contigs.txt` in the output
+  directory, keeps `per_contig/`, logs `RUN INCOMPLETE` and exits with status
+  **1**. Running the same command with `--resume` then computes only the failed
+  contigs.
+
+From Python, `run_pipeline_streaming` raises `baleen.ContigFailuresError` in that
+case (`.failed`, `.output_paths`, `.metadata`).
+
 ## `baleen aggregate`
 
 Re-runs the HMM and/or site aggregation from a saved pipeline pickle without

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 import logging
 import multiprocessing as mp
@@ -98,6 +99,135 @@ def _available_cpus(
     if quota is not None:
         n = min(n, max(1, int(quota)))
     return max(1, n)
+
+
+class ContigFailuresError(RuntimeError):
+    """Some contigs could not be processed.
+
+    The run finished for the others and its outputs were written, but they
+    are **partial**.  ``failed`` lists the contigs, ``output_paths`` and
+    ``metadata`` are what the function would have returned (``results`` for
+    :func:`run_pipeline`).  The per-contig files of the successful contigs
+    are kept, so the same call with ``resume=True`` only recomputes the
+    failed ones.
+    """
+
+    def __init__(self, failed: list[str], message: str, *, output_paths: Any = None,
+                 metadata: Any = None, results: Any = None) -> None:
+        super().__init__(message)
+        self.failed = list(failed)
+        self.output_paths = output_paths
+        self.metadata = metadata
+        self.results = results
+
+
+FAILED_CONTIGS_FILENAME = "failed_contigs.txt"
+# A GPU DTW call that fails is retried after a device reset, then on halves
+# of its positions down to this depth (a failure caused by one position, or
+# by memory pressure, then costs only that part).
+_MAX_DTW_SPLIT_DEPTH = 3
+# How often the worker pool is rebuilt after a worker process died.
+_MAX_POOL_RESTARTS = 5
+_RUNNING_DIRNAME = ".running"
+# GPU DTW calls of this process that failed and were retried (per process;
+# a worker reports the count of each contig in its ContigSummary).
+_dtw_recoveries = 0
+
+
+def _reset_gpu() -> None:
+    """Destroy this process's CUDA context: an error such as an illegal
+    memory access is sticky, every later call in the same context fails."""
+    try:
+        _cuda_dtw.cleanup()
+    except Exception:  # the reset is best effort
+        logger.debug("GPU reset failed", exc_info=True)
+
+
+def _dtw_with_retry(
+    signal_lists: list[list[NDArray[np.float32]]],
+    *,
+    use_cuda: Optional[bool],
+    num_cuda_streams: int,
+    cuda_device: int,
+    _depth: int = 0,
+) -> list[NDArray[np.float64]]:
+    """Multi-position pairwise DTW that survives a GPU error.
+
+    A ``RuntimeError`` from the GPU backend leads to a device reset and one
+    retry; if that fails too, the positions are split in two halves which
+    are tried separately (up to ``_MAX_DTW_SPLIT_DEPTH`` times).  Errors of
+    the CPU backend and invalid input are not retried.
+    """
+    def call() -> list[NDArray[np.float64]]:
+        return _cuda_dtw.dtw_multi_position_pairwise(
+            signal_lists, use_cuda=use_cuda, num_streams=num_cuda_streams, device_id=cuda_device,
+        )
+
+    global _dtw_recoveries
+    try:
+        return call()
+    except RuntimeError as exc:
+        if use_cuda is False or not _cuda_dtw.CUDA_AVAILABLE:
+            raise
+        if _depth == 0:
+            _dtw_recoveries += 1
+        logger.warning(
+            "    GPU DTW failed on %d position(s) (%s); resetting the device and retrying",
+            len(signal_lists), exc,
+        )
+    _reset_gpu()
+    try:
+        return call()
+    except RuntimeError:
+        if len(signal_lists) < 2 or _depth >= _MAX_DTW_SPLIT_DEPTH:
+            raise
+    _reset_gpu()
+    mid = len(signal_lists) // 2
+    logger.warning("    retry failed; splitting into %d + %d positions", mid, len(signal_lists) - mid)
+    kwargs = dict(use_cuda=use_cuda, num_cuda_streams=num_cuda_streams, cuda_device=cuda_device, _depth=_depth + 1)
+    return _dtw_with_retry(signal_lists[:mid], **kwargs) + _dtw_with_retry(signal_lists[mid:], **kwargs)
+
+
+def _running_marker(per_contig_dir: Path, contig: str) -> Path:
+    return Path(per_contig_dir) / _RUNNING_DIRNAME / f"{_sanitize_contig_filename(contig)}.started"
+
+
+def _run_contig_worker(**kwargs: Any) -> "ContigSummary":
+    """Pool entry point for one contig.
+
+    Leaves a marker file while the contig is being processed, so that the
+    parent can tell which contigs were in progress if a worker process dies
+    (a segfault or an out-of-memory kill takes no Python exception path).
+    """
+    marker = _running_marker(kwargs["per_contig_dir"], kwargs["contig"])
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    try:
+        return _process_contig_counting_recoveries(**kwargs)
+    finally:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+def _process_contig_counting_recoveries(**kwargs: Any) -> "ContigSummary":
+    """:func:`_process_contig_streaming`, recording in the summary how many GPU
+    DTW calls of this contig failed and were recovered by a retry."""
+    before = _dtw_recoveries
+    summary = _process_contig_streaming(**kwargs)
+    summary.dtw_recoveries = _dtw_recoveries - before
+    return summary
+
+
+def _write_failed_contigs(output_dir: Path, failed: list[str]) -> Path:
+    """Write (or, without failures, remove) ``failed_contigs.txt``."""
+    path = Path(output_dir) / FAILED_CONTIGS_FILENAME
+    if failed:
+        path.write_text("".join(f"{c}\n" for c in sorted(set(failed))))
+    elif path.exists():
+        path.unlink()
+    return path
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -433,6 +563,8 @@ class ContigSummary:
     tsv_path: Path
     bam_path: Optional[Path] = None
     reads_path: Optional[Path] = None
+    dtw_recoveries: int = 0
+    """GPU DTW calls of this contig that failed and succeeded on retry."""
 
 
 class _SerializedPayload(TypedDict):
@@ -671,11 +803,11 @@ def _run_chunked_dtw(
 
     matrices: list[NDArray[np.float64]] = []
     for chunk_indices in chunks:
-        matrices.extend(_cuda_dtw.dtw_multi_position_pairwise(
+        matrices.extend(_dtw_with_retry(
             [signal_lists[i] for i in chunk_indices],
             use_cuda=use_cuda,
-            num_streams=num_cuda_streams,
-            device_id=cuda_device,
+            num_cuda_streams=num_cuda_streams,
+            cuda_device=cuda_device,
         ))
     return matrices
 
@@ -1480,6 +1612,7 @@ def run_pipeline(
     gpu_mems = _get_gpu_memory(cuda_devices) if gpu_memory_limit is None else [gpu_memory_limit]
     gpu_workers, device_for_worker = _gpu_concurrent_workers(threads, gpu_mems, cuda_devices)
 
+    failed: list[str] = []
     try:
         if threads > 1:
             # Parallel processing with multiprocessing
@@ -1524,7 +1657,6 @@ def run_pipeline(
                     ): contig
                     for idx, contig in enumerate(passed_contigs, 1)
                 }
-                failed = []
                 with tqdm(
                     total=len(passed_contigs),
                     desc="Pipeline",
@@ -1596,6 +1728,13 @@ def run_pipeline(
                 len(results), total_positions, pipeline_elapsed)
     logger.info("=" * 60)
 
+    if failed:
+        raise ContigFailuresError(
+            failed,
+            f"{len(set(failed))} of {len(passed_contigs)} contig(s) failed: {', '.join(sorted(set(failed)))}; "
+            "the results of the other contigs are in the exception's .results",
+            metadata=metadata, results=results,
+        )
     return results, metadata
 
 
@@ -2076,6 +2215,7 @@ def run_pipeline_streaming(
 
     summaries: list[ContigSummary] = list(resumed_summaries)
     failed: list[str] = []
+    restarts = 0  # times the worker pool had to be rebuilt
 
     try:
         worker_kwargs = dict(
@@ -2129,44 +2269,96 @@ def run_pipeline_streaming(
             for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
                 os.environ.setdefault(var, "1")
             ctx = mp.get_context('spawn')
-            with ProcessPoolExecutor(max_workers=threads, mp_context=ctx) as executor:
-                futures = {
-                    executor.submit(
-                        _process_contig_streaming,
-                        contig=contig,
-                        contig_idx=idx,
-                        total_contigs=len(passed_contigs),
-                        cuda_device=device_for_worker[(idx - 1) % len(device_for_worker)] if device_for_worker else 0,
-                        **worker_kwargs,
-                    ): contig
-                    for idx, contig in enumerate(passed_contigs, 1)
-                }
-                with tqdm(
-                    total=len(passed_contigs),
-                    desc="Pipeline",
-                    unit="contig",
-                    bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} contigs [{elapsed}<{remaining}] {postfix}",
-                ) as pbar:
-                    for future in as_completed(futures):
-                        contig = futures[future]
-                        try:
-                            summary = future.result()
-                        except Exception:
-                            logger.exception("Worker failed for contig %s", contig)
-                            failed.append(contig)
+            shutil.rmtree(per_contig_dir / _RUNNING_DIRNAME, ignore_errors=True)  # markers of a killed run
+            with tqdm(
+                total=len(passed_contigs),
+                desc="Pipeline",
+                unit="contig",
+                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} contigs [{elapsed}<{remaining}] {postfix}",
+            ) as pbar:
+
+                def run_pool(items: list[tuple[int, str]], n_workers: int) -> list[tuple[int, str]]:
+                    """Process ``(index, contig)`` items; return those left unfinished
+                    because a worker process died (which breaks the whole pool)."""
+                    unfinished: list[tuple[int, str]] = []
+                    with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as executor:
+                        futures: dict[Any, tuple[int, str]] = {}
+                        for n_submitted, (idx, contig) in enumerate(items):
+                            try:
+                                future = executor.submit(
+                                    _run_contig_worker,
+                                    contig=contig,
+                                    contig_idx=idx,
+                                    total_contigs=len(passed_contigs),
+                                    cuda_device=device_for_worker[(idx - 1) % len(device_for_worker)] if device_for_worker else 0,
+                                    **worker_kwargs,
+                                )
+                            except BrokenProcessPool:
+                                # a worker died while contigs were still being submitted
+                                unfinished.extend(items[n_submitted:])
+                                break
+                            futures[future] = (idx, contig)
+                        for future in as_completed(futures):
+                            idx, contig = futures[future]
+                            try:
+                                summary = future.result()
+                            except BrokenProcessPool:
+                                unfinished.append((idx, contig))
+                                continue
+                            except Exception:
+                                logger.exception("Worker failed for contig %s", contig)
+                                failed.append(contig)
+                                pbar.update(1)
+                                continue
+                            summaries.append(summary)
+                            pbar.set_postfix_str(
+                                f"{summary.contig_name} ({summary.n_sites} sites)"
+                            )
                             pbar.update(1)
-                            continue
-                        summaries.append(summary)
-                        pbar.set_postfix_str(
-                            f"{summary.contig_name} ({summary.n_sites} sites)"
+                    return unfinished
+
+                items = list(enumerate(passed_contigs, 1))
+                while items:
+                    unfinished = run_pool(items, threads)
+                    if not unfinished:
+                        break
+                    # A worker died.  Contigs that were being processed are the
+                    # suspects: each is run alone, so one that kills its worker
+                    # again is identified and given up; the rest go back to a
+                    # full pool.
+                    restarts += 1
+                    unfinished.sort()  # futures of a broken pool come back in no particular order
+                    suspects = [it for it in unfinished if _running_marker(per_contig_dir, it[1]).exists()]
+                    rest = [it for it in unfinished if it not in suspects]
+                    shutil.rmtree(per_contig_dir / _RUNNING_DIRNAME, ignore_errors=True)
+                    logger.warning(
+                        "  A worker process died (%d contig(s) unfinished, %d of them in progress); "
+                        "restarting the pool (%d/%d)",
+                        len(unfinished), len(suspects), restarts, _MAX_POOL_RESTARTS,
+                    )
+                    if restarts > _MAX_POOL_RESTARTS:
+                        logger.error(
+                            "  The worker pool broke %d times; giving up on %d contig(s). "
+                            "If workers are being killed for memory, lower --threads.",
+                            restarts, len(unfinished),
                         )
-                        pbar.update(1)
-                if failed:
-                    logger.error("%d contig(s) failed: %s", len(failed), ", ".join(failed))
+                        failed.extend(contig for _idx, contig in unfinished)
+                        pbar.update(len(unfinished))
+                        break
+                    for item in suspects:
+                        if run_pool([item], 1):
+                            logger.error("Contig %s made its worker process die twice; giving up on it", item[1])
+                            failed.append(item[1])
+                            pbar.update(1)
+                            shutil.rmtree(per_contig_dir / _RUNNING_DIRNAME, ignore_errors=True)
+                    items = rest
+            shutil.rmtree(per_contig_dir / _RUNNING_DIRNAME, ignore_errors=True)
+            if failed:
+                logger.error("%d contig(s) failed: %s", len(failed), ", ".join(failed))
         else:
             for contig_idx, contig in enumerate(passed_contigs, 1):
                 try:
-                    summary = _process_contig_streaming(
+                    summary = _process_contig_counting_recoveries(
                         contig=contig,
                         contig_idx=contig_idx,
                         total_contigs=len(passed_contigs),
@@ -2228,7 +2420,10 @@ def run_pipeline_streaming(
         n_significant = sum(s.n_significant for s in sorted_summaries)
     total_positions = sum(s.n_positions for s in sorted_summaries)
 
-    if not keep_intermediate:
+    # With failed contigs the per-contig files stay, so that the same command
+    # with resume=True recomputes only those.
+    failed_path = _write_failed_contigs(output_dir_path, failed)
+    if not keep_intermediate and not failed:
         shutil.rmtree(per_contig_dir, ignore_errors=True)
         per_contig_dir_out: Optional[Path] = None
     else:
@@ -2244,12 +2439,24 @@ def run_pipeline_streaming(
     )
     logger.info("=" * 60)
 
+    # Errors that were recovered leave complete results, but are reported.
+    n_recovered = sum(s.dtw_recoveries for s in sorted_summaries)
+    if n_recovered or restarts:
+        logger.warning(
+            "Recovered during this run: %d GPU DTW error(s) retried successfully (in %d contig(s)), "
+            "%d restart(s) of the worker pool after a worker process died.%s",
+            n_recovered, sum(1 for s in sorted_summaries if s.dtw_recoveries), restarts,
+            "" if failed else " The results are complete.",
+        )
+
     output_paths: dict[str, Any] = {
         "site_tsv": site_tsv_path,
         "read_bam": final_bam_path,
         "per_contig_dir": per_contig_dir_out,
         "n_total_sites": n_total_sites,
         "n_significant": n_significant,
+        "n_dtw_recoveries": n_recovered,
+        "n_pool_restarts": restarts,
     }
 
     if output_dir_temp is not None:
@@ -2262,4 +2469,13 @@ def run_pipeline_streaming(
         output_paths["read_bam"] = None
         output_paths["per_contig_dir"] = None
 
+    if failed:
+        n_failed = len(set(failed))
+        raise ContigFailuresError(
+            failed,
+            f"{n_failed} of {n_failed + len(sorted_summaries)} contig(s) failed (listed in {failed_path}); "
+            "the outputs written are PARTIAL. Run the same command with --resume / resume=True to "
+            "compute only the failed contigs.",
+            output_paths=output_paths, metadata=metadata,
+        )
     return output_paths, metadata
