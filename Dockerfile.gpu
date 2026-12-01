@@ -1,5 +1,7 @@
 # --- Build stage ---
-FROM nvidia/cuda:12.2.2-devel-ubuntu22.04 AS builder
+# The CUDA *runtime* image is enough: Baleen has no compiled code of its own;
+# its DTW comes from krill's CUDA wheel, which only needs libcudart.so.12.
+FROM nvidia/cuda:12.2.2-runtime-ubuntu22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -14,39 +16,25 @@ RUN sed -i 's|http://archive.ubuntu.com|http://azure.archive.ubuntu.com|g; \
     wget build-essential zlib1g-dev libhdf5-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install f5c v1.6 — use the CPU build (not the CUDA build) on purpose.
-# baleen already runs its own DTW on the GPU (the _cuda_dtw extension below).
-# Running f5c eventalign on the GPU as well makes the two contend for device
-# memory, and with multiple parallel contig workers the concurrent f5c CUDA
-# jobs readily OOM the card. The CPU f5c keeps eventalign off the GPU so the
-# whole device is left for cuDTW; its shared-library deps (libz, libstdc++,
-# libgcc_s, …) are a strict subset of the CUDA binary's and are already present
-# in the runtime stage, so no extra packages are needed. eventalign runs on CPU
-# but is not the pipeline bottleneck (the DTW is).
+# Install f5c v1.6 (only used with --signal-backend f5c) — the CPU build, on
+# purpose: the DTW runs on the GPU, and f5c eventalign on the GPU as well makes
+# the two contend for device memory (concurrent f5c CUDA jobs from parallel
+# contig workers readily OOM the card).  Its shared-library deps are already
+# present in the runtime stage.
 RUN wget -q "https://github.com/hasindu2008/f5c/releases/download/v1.6/f5c-v1.6-binaries.tar.gz" \
     && tar xf f5c-v1.6-binaries.tar.gz \
     && cp f5c-v1.6/f5c_x86_64_linux /usr/local/bin/f5c \
     && chmod +x /usr/local/bin/f5c \
     && rm -rf f5c-v1.6 f5c-v1.6-binaries.tar.gz
 
-# Install baleen with CUDA; ensure console_script is at a known path.
-# -v surfaces nvcc compile/link output so silent CUDA fallback is visible in CI.
-# After install, verify _cuda_dtw*.so was actually built — fail loud otherwise.
+# Install baleen (pure Python); ensure console_script is at a known path.
+# Ubuntu 22.04's pip (22.0) installs a pyproject-only project as
+# "UNKNOWN-0.0.0", so pip is upgraded first.
 WORKDIR /app
 COPY . .
-RUN pip3 install pytest \
-    && pip3 install --no-cache-dir -v . 2>&1 | tee /tmp/pip-install.log \
-    && SO_PATH=$(cd / && python3 -c "import baleen._cuda_dtw, os; print(os.path.dirname(baleen._cuda_dtw.__file__))") \
-    && if ! ls "$SO_PATH"/_cuda_dtw*.so >/dev/null 2>&1; then \
-         echo "ERROR: CUDA extension (.so) was not built — image would be CPU-only." >&2; \
-         echo "SO_PATH=$SO_PATH" >&2; \
-         echo "find result:" >&2; \
-         find /usr/local/lib /usr/lib -name '_cuda_dtw*.so' 2>/dev/null >&2 || true; \
-         echo "pip install log tail:" >&2; \
-         tail -80 /tmp/pip-install.log >&2; \
-         exit 1; \
-       fi \
-    && echo "OK: _cuda_dtw $(ls $SO_PATH/_cuda_dtw*.so)" \
+RUN python3 -m pip install --no-cache-dir --upgrade pip \
+    && pip3 install pytest \
+    && pip3 install --no-cache-dir . 2>&1 | tee /tmp/pip-install.log \
     && if ! python3 -c "import pyslow5" >/dev/null 2>&1; then \
          echo "ERROR: pyslow5 not importable — a dependency install was masked by the" >&2; \
          echo "pip '| tee' pipe and read-id intersection would crash at runtime." >&2; \
@@ -63,14 +51,16 @@ RUN pip3 install pytest \
        fi \
     && chmod +x /usr/local/bin/baleen
 
-# krill: the default in-memory signal backend.  Installed from its own index
-# ONLY (PyPI's "krill" is an unrelated package with a higher version number),
-# CPU wheel, pinned; the build fails if it cannot construct an aligner.
-# The CPU build is used on purpose, for the same reason as f5c above: the GPU
-# is left to cuDTW.
-RUN pip3 install --no-cache-dir "krill==0.1.8" --no-deps \
-        --index-url https://loganylchen.github.io/krill-dist/simple/ \
-    && cd / && python3 -c "import krill; krill.Aligner(pore='rna002', use_gpu=False); print('OK: krill')"
+# krill: signal alignment and every DTW distance.  Installed from its own
+# index ONLY (PyPI's "krill" is an unrelated package with a higher version
+# number), CUDA 12.2 wheel, pinned.  The build fails loudly if the wheel is
+# not the CUDA build or cannot construct a CPU aligner — the image would
+# otherwise silently run its DTW on the CPU, hundreds of times slower.
+# (The aligner is always built with use_gpu=False: a GPU aligner reserves most
+# of the free device memory, which the DTW needs.)
+RUN pip3 install --no-cache-dir "krill==0.1.10+cu122" --no-deps \
+        --index-url https://loganylchen.github.io/krill-dist/cu122/simple/ \
+    && cd / && python3 -c "import krill; assert krill.built_with_cuda and krill.dtw_extension_available(), 'krill is not the CUDA build'; krill.Aligner(pore='rna002', use_gpu=False); import baleen._dtw; print('OK: krill', krill.dtw_backend())"
 
 # Record the Python version so the runtime stage can verify it matches
 RUN python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' \

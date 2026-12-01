@@ -1,31 +1,34 @@
 [build-system]
-requires = ["setuptools>=64", "wheel", "numpy"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "baleen"
 version = "1.0.2"
 description = "Hierarchical Bayesian framework for RNA modification detection from nanopore direct RNA sequencing"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {file = "LICENSE"}
 authors = [
     {name = "Logan Chen"},
 ]
-keywords = ["nanopore", "RNA-modifications", "DTW", "CUDA", "HMM", "bioinformatics"]
+keywords = ["nanopore", "RNA-modifications", "DTW", "HMM", "bioinformatics"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
+# krill (signal alignment and DTW) is required too, but cannot be listed here:
+# the PyPI package named "krill" is an unrelated project.  It is installed
+# from its own index; see docs/installation.md.
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.9",
-    "tslearn>=0.6",
+    "numba>=0.57",
     "pysam>=0.21",
     "tqdm>=4.60",
     "pandas>=1.5",

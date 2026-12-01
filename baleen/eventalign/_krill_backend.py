@@ -20,7 +20,10 @@ that read.  Only forward-strand primary records with a full query sequence
 are usable (reverse, hard-clipped and sequence-less records are skipped).
 
 krill is not on PyPI under that name (the PyPI ``krill`` is an unrelated
-package); install it from its own index, see :data:`KRILL_INSTALL_HINT`.
+package); install it from its own index, see
+:data:`baleen._krill.KRILL_INSTALL_HINT`.  The aligner always runs on the
+CPU (``use_gpu=False``): a GPU ``krill.Aligner`` reserves most of the free
+device memory, which the DTW needs.
 
 Public API
 ----------
@@ -39,6 +42,13 @@ from typing import Any, Optional, Sequence, Union
 import numpy as np
 from numpy.typing import NDArray
 
+from baleen._krill import (  # noqa: F401  (re-exported: the krill checks live in baleen._krill)
+    KRILL_INSTALL_HINT,
+    KRILL_MAX_VERSION,
+    KRILL_MIN_VERSION,
+    _parse_version,
+    check_krill,
+)
 from baleen.eventalign._chemistry import KMER_LENGTH
 from baleen.eventalign._signal import PositionSignals
 
@@ -46,60 +56,9 @@ logger = logging.getLogger(__name__)
 
 PathLike = Union[str, Path]
 
-KRILL_MIN_VERSION = (0, 1, 8)
-KRILL_MAX_VERSION = (0, 2)  # exclusive
-KRILL_INSTALL_HINT = (
-    "Install krill from its own package index (not PyPI, whose 'krill' is an "
-    "unrelated project):\n"
-    "  pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/\n"
-    "krill provides wheels for Python 3.10-3.12 on Linux x86_64.  Alternatively "
-    "use --signal-backend f5c."
-)
-
 _CIGAR_HARD_CLIP = 5
 _VALID_BASES = frozenset("ACGTUacgtu")
 _ALIGNERS: dict[tuple[str, int], Any] = {}
-
-
-def _parse_version(text: str) -> tuple[int, ...]:
-    parts = []
-    for piece in text.split("+")[0].split("."):
-        digits = "".join(ch for ch in piece if ch.isdigit())
-        if not digits:
-            break
-        parts.append(int(digits))
-    return tuple(parts)
-
-
-def check_krill() -> str:
-    """Verify that a compatible krill is importable; return its version.
-
-    Raises
-    ------
-    RuntimeError
-        If krill is missing, is the unrelated PyPI package, or has an
-        unsupported version.
-    """
-    from importlib import metadata
-
-    try:
-        version = metadata.version("krill")
-        krill = importlib.import_module("krill")
-    except (metadata.PackageNotFoundError, ImportError) as exc:
-        raise RuntimeError(f"krill is not installed.\n{KRILL_INSTALL_HINT}") from exc
-    if not hasattr(krill, "Aligner"):
-        raise RuntimeError(
-            f"The installed 'krill' ({version}) is not the nanopore aligner "
-            f"(no krill.Aligner).\n{KRILL_INSTALL_HINT}"
-        )
-    parsed = _parse_version(version)
-    if not (KRILL_MIN_VERSION <= parsed < KRILL_MAX_VERSION):
-        raise RuntimeError(
-            f"krill {version} is not supported; need >= "
-            f"{'.'.join(map(str, KRILL_MIN_VERSION))} and < "
-            f"{'.'.join(map(str, KRILL_MAX_VERSION))}.\n{KRILL_INSTALL_HINT}"
-        )
-    return version
 
 
 def _get_aligner(chemistry: str, num_thread: int) -> Any:

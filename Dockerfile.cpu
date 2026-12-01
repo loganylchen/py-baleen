@@ -14,10 +14,9 @@ RUN wget -q "https://github.com/hasindu2008/f5c/releases/download/v1.6/f5c-v1.6-
     && chmod +x /usr/local/bin/f5c \
     && rm -rf f5c-v1.6 f5c-v1.6-binaries.tar.gz
 
-# Install baleen (CPU only); copy console_script to a known path
+# Install baleen (pure Python); copy console_script to a known path
 WORKDIR /app
 COPY . .
-ENV BALEEN_NO_CUDA=1
 RUN pip install --no-cache-dir . \
     && BALEEN_BIN="$(which baleen 2>/dev/null)" \
     && if [ -z "$BALEEN_BIN" ]; then \
@@ -27,12 +26,12 @@ RUN pip install --no-cache-dir . \
        fi \
     && chmod +x /usr/local/bin/baleen
 
-# krill: the default in-memory signal backend.  Installed from its own index
-# ONLY (PyPI's "krill" is an unrelated package with a higher version number),
-# CPU wheel, pinned; the build fails if it cannot construct an aligner.
-RUN pip install --no-cache-dir "krill==0.1.8" --no-deps \
+# krill: signal alignment and every DTW distance.  Installed from its own
+# index ONLY (PyPI's "krill" is an unrelated package with a higher version
+# number), CPU wheel, pinned; the build fails if it cannot construct an aligner.
+RUN pip install --no-cache-dir "krill==0.1.10" --no-deps \
         --index-url https://loganylchen.github.io/krill-dist/simple/ \
-    && python3 -c "import krill; krill.Aligner(pore='rna002', use_gpu=False); print('OK: krill')"
+    && cd / && python3 -c "import krill, baleen._dtw; krill.Aligner(pore='rna002', use_gpu=False); print('OK: krill', krill.dtw_backend())"
 
 # --- Runtime stage ---
 FROM python:3.11-slim

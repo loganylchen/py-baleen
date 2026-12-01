@@ -9,18 +9,29 @@ behaviour, and the knobs that control throughput.
 
 ## DTW backend
 
-The `_cuda_dtw` module selects a backend **at import time**:
+Every DTW distance is computed by [krill](https://github.com/loganylchen/krill-dist)
+(`baleen._dtw` is a thin layer over `krill.dtw_*`):
 
-- **CUDA (GPU)** if the `_cuda_dtw` C extension compiled with CUDA support.
-- **CPU (`tslearn`)** fallback otherwise.
+- **GPU** — the cuDTW++ warp-shuffle kernels, with krill's CUDA wheel
+  (`krill==<version>+cu122`) and a visible device.
+- **CPU** — krill's multithreaded implementation, always available. It is
+  several hundred times slower on realistic position groups, so it is only
+  practical for small targets.
 
-Check which one is active:
+Check which one will be used:
 
 ```python
-from baleen._cuda_dtw import backend, is_available
+from baleen._dtw import backend, is_available
 print("DTW backend:", backend())     # "cuda" or "cpu"
-print("CUDA available:", is_available())
+print("GPU DTW available:", is_available())
 ```
+
+The run log states it too (`krill version … OK (DTW backend: cuda, …)`).
+
+The two backends return the same distances except for signals longer than 2047
+samples (2046 when the lengths within a position differ): a GPU kernel cannot
+hold more, so such signals are resampled down on the GPU and used at full length
+on the CPU.
 
 Force a backend per run:
 
@@ -30,7 +41,16 @@ Force a backend per run:
 | `--no-cuda` | Force the CPU backend. |
 | `--gpu-memory-limit BYTES` | Cap the GPU memory budget for concurrent DTW workers. |
 
-### CUDA kernel characteristics
+### When a GPU call fails
+
+A GPU DTW call that fails is retried, then split into smaller groups of
+positions (which resolves a call that did not fit the device memory). Baleen
+does not move the work to the CPU on its own: that would be hundreds of times
+slower and would hide the problem. If the device has become unusable for a
+worker process, that worker is replaced by a fresh one. What could not be
+computed is reported, see [CLI › Errors and exit status](cli.md#errors-and-exit-status).
+
+## CUDA kernel characteristics
 
 - **FP32 only.** The kernel is templated on `float`; FP16 is deliberately not
   used because it cripples Pascal consumer GPUs (1/64 FP32 throughput).

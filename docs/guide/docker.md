@@ -6,19 +6,18 @@ repository** `py-baleen`; the variant is a tag **suffix** (`-cpu` / `-gpu`):
 
 | Dockerfile | Tag suffix | Base / f5c build |
 |------------|-----------|------------------|
-| `Dockerfile.cpu` | `-cpu` | `python:3.11-slim`, **CPU** f5c, CUDA DTW disabled (CPU `tslearn` backend). |
-| `Dockerfile.gpu` | `-gpu` | `nvidia/cuda:12.2.2-runtime-ubuntu22.04`, **CPU** f5c + GPU CUDA DTW. |
+| `Dockerfile.cpu` | `-cpu` | `python:3.11-slim`, krill CPU wheel (DTW on the CPU), **CPU** f5c. |
+| `Dockerfile.gpu` | `-gpu` | `nvidia/cuda:12.2.2-runtime-ubuntu22.04`, krill CUDA wheel (DTW on the GPU), **CPU** f5c. |
 
 Tags follow `<ref>-<variant>`: `latest-*` is published only from `main`;
 branch and long-SHA tags are published for every build; and semantic-version
 tags (`X.Y.Z-*`, e.g. `1.0.2-gpu`) are published when a `vX.Y.Z` release tag is
-pushed. Both images bundle **krill** (the default signal backend) and **f5c v1.6** and set `ENTRYPOINT ["baleen"]` with a
-`/data` working directory.
-The GPU image ships f5c's **CPU build** on purpose: Baleen already uses the GPU
-for its CUDA DTW, and running f5c eventalign on the GPU too made the two contend
-for device memory (concurrent jobs from parallel contig workers could OOM the
-card). Keeping eventalign on the CPU leaves the whole GPU for cuDTW; eventalign
-is not the pipeline bottleneck.
+pushed. Both images bundle **krill** (signal alignment and DTW) and **f5c v1.6** and set
+`ENTRYPOINT ["baleen"]` with a `/data` working directory.
+Signal alignment runs on the CPU in both images, on purpose: the GPU is used
+for the DTW, and a GPU aligner (krill's reserves most of the free device
+memory; f5c's concurrent jobs from parallel contig workers could OOM the card)
+would contend with it. Alignment is not the pipeline bottleneck.
 
 Published to two registries:
 
@@ -45,12 +44,12 @@ Dockerfile directly:
 # CPU
 docker build -f Dockerfile.cpu -t py-baleen:cpu .
 
-# GPU (needs nvcc/CUDA toolkit during build)
+# GPU (nothing is compiled; krill's CUDA wheel is downloaded)
 docker build -f Dockerfile.gpu -t py-baleen:gpu .
 ```
 
-The GPU build **fails loudly** if the `_cuda_dtw` C extension did not compile, so
-a successful image is guaranteed to have a working CUDA backend rather than a
+The GPU build **fails loudly** if the krill wheel it installed is not the CUDA
+build, so a successful image is guaranteed to have the GPU DTW rather than a
 silent CPU fallback.
 
 ## Run the pipeline in a container
@@ -86,7 +85,7 @@ docker run --rm --gpus all \
 
 ```bash
 docker run --rm --gpus all py-baleen:gpu \
-    python3 -c "from baleen._cuda_dtw import backend, is_available; \
+    python3 -c "from baleen._dtw import backend, is_available; \
 print('backend:', backend(), 'cuda:', is_available())"
 # Expected: backend: cuda cuda: True
 ```

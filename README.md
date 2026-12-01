@@ -12,7 +12,7 @@ For RNA002 data the default is the **integrated single-molecule model**: every r
 
 - **Integrated single-molecule model (default for RNA002)** — a two-component mixture per site on signal level, denoised DTW and base-calling evidence gives each read a modification probability and each site a stoichiometry; four site tests are combined and calibrated against the run's own null. On rRNA mixtures and HEK293T m6A it ranks sites better than the DTW/HMM model, most clearly at low stoichiometry.
 - **In-memory signal alignment (krill, default)** — each read's signal is aligned to its own basecalls and projected to the reference through the BAM: no FASTQ, no temporary files. `--signal-backend f5c` keeps the f5c eventalign path.
-- **CUDA-accelerated DTW** — Batched multi-position GPU kernel processes all positions per contig in a single launch with concurrent CUDA streams. Automatic CPU fallback via tslearn.
+- **GPU DTW** — cuDTW++ kernels (through krill's CUDA wheel) process all positions of a contig in batched multi-position calls with concurrent CUDA streams; a multithreaded CPU backend is always available.
 - **Three-stage hierarchical modification calling**
   - **V1**: Robust IVT null estimation with coverage-adaptive three-level shrinkage (position → local window → global)
   - **V2**: Anchored two-component mixture EM with continuous soft gating (replaces hard binary thresholds)
@@ -25,12 +25,14 @@ For RNA002 data the default is the **integrated single-molecule model**: every r
 
 ### From source
 
+Baleen is pure Python; signal alignment and DTW come from [krill](https://github.com/loganylchen/krill-dist), which is installed from its own index (the PyPI package named `krill` is an unrelated project):
+
 ```bash
-# With CUDA (auto-detected if nvcc is available)
 pip install .
 
-# CPU only (skip CUDA compilation)
-BALEEN_NO_CUDA=1 pip install .
+# then ONE of:
+pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/        # CPU
+pip install 'krill==0.1.10+cu122' --no-deps --index-url https://loganylchen.github.io/krill-dist/cu122/simple/   # GPU, CUDA 12.2
 ```
 
 ### Docker
@@ -51,11 +53,11 @@ docker pull ghcr.io/loganylchen/py-baleen:latest-gpu
 
 ### Prerequisites
 
-- Python >= 3.9
-- [krill](https://github.com/loganylchen/krill-dist) ≥ 0.1.8, < 0.2 for signal alignment (the default backend; Python 3.10–3.12, Linux x86_64). It is **not** the PyPI package of that name — install it from its own index:
+- Python 3.10 – 3.12 on Linux x86_64, pip >= 23
+- [krill](https://github.com/loganylchen/krill-dist) ≥ 0.1.10, < 0.2 — required: signal alignment and DTW. It is **not** the PyPI package of that name — install it from its own index:
   `pip install krill --no-deps --index-url https://loganylchen.github.io/krill-dist/simple/`
 - [f5c](https://github.com/hasindu2008/f5c) (>= v1.4) on `PATH` — only for `--signal-backend f5c`
-- CUDA toolkit (optional, for GPU-accelerated DTW)
+- An NVIDIA GPU with the CUDA 12 runtime (optional; with krill's `+cu122` wheel the DTW runs on the GPU, several hundred times faster)
 
 ## Quick Start
 

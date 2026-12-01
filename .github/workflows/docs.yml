@@ -33,7 +33,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install docs dependencies
-        run: BALEEN_NO_CUDA=1 pip install ".[docs]"
+        run: pip install ".[docs]"
 
       - name: Build site (strict)
         run: mkdocs build --strict

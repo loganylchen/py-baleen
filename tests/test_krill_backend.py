@@ -265,11 +265,15 @@ class TestCheckKrill:
         fake = types.ModuleType("krill")
         fake.Aligner = object  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "krill", fake)
-        monkeypatch.setattr(metadata, "version", lambda name: "0.1.7")
+        for too_old in ("0.1.7", "0.1.9"):          # DTW needs 0.1.10
+            monkeypatch.setattr(metadata, "version", lambda name, v=too_old: v)
+            with pytest.raises(RuntimeError, match="not supported"):
+                kb.check_krill()
+        monkeypatch.setattr(metadata, "version", lambda name: "0.2.0")
         with pytest.raises(RuntimeError, match="not supported"):
             kb.check_krill()
-        monkeypatch.setattr(metadata, "version", lambda name: "0.1.8+cu122")
-        assert kb.check_krill() == "0.1.8+cu122"
+        monkeypatch.setattr(metadata, "version", lambda name: "0.1.10+cu122")
+        assert kb.check_krill() == "0.1.10+cu122"
 
 
 class TestChemistry:
