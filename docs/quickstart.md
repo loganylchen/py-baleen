@@ -10,7 +10,7 @@ You need, for **each** condition (native and IVT control):
 | File | Description |
 |------|-------------|
 | BAM (sorted + indexed) | Alignments to the reference transcriptome. |
-| FASTQ (`.gz`) | Basecalled reads. |
+| FASTQ (`.gz`) | Basecalled reads — only needed with `--signal-backend f5c`. |
 | BLOW5 | Raw signal. |
 
 …plus a single reference FASTA (indexed with `.fai`). See
@@ -21,14 +21,18 @@ You need, for **each** condition (native and IVT control):
 ```bash
 baleen run \
     --native-bam native.bam \
-    --native-fastq native.fq.gz \
     --native-blow5 native.blow5 \
     --ivt-bam ivt.bam \
-    --ivt-fastq ivt.fq.gz \
     --ivt-blow5 ivt.blow5 \
     --ref ref.fa \
     -o results/
 ```
+
+By default the signal is aligned in memory with krill (no FASTQ) and the chemistry is
+detected from the BLOW5 files: RNA002 runs use the integrated single-molecule model,
+RNA004 runs the DTW/HMM model. To force the f5c + DTW/HMM pipeline add
+`--signal-backend f5c --read-model dtw-hmm --native-fastq native.fq.gz --ivt-fastq ivt.fq.gz`.
+See the [Pipeline Overview](guide/overview.md).
 
 This produces:
 
@@ -92,10 +96,10 @@ from baleen import run_pipeline_streaming
 
 output_paths, metadata = run_pipeline_streaming(
     native_bam="native.bam",
-    native_fastq="native.fq.gz",
+    native_fastq=None,          # only needed with signal_backend="f5c"
     native_blow5="native.blow5",
     ivt_bam="ivt.bam",
-    ivt_fastq="ivt.fq.gz",
+    ivt_fastq=None,
     ivt_blow5="ivt.blow5",
     ref_fasta="ref.fa",
     output_dir="results/",

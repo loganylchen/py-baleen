@@ -33,7 +33,13 @@ per-site modification probabilities.
 - **CUDA-accelerated DTW** — a batched multi-position GPU kernel processes all
   positions of a contig in a single launch with concurrent CUDA streams.
   Automatic CPU fallback via `tslearn` when no GPU is available.
-- **Three-stage hierarchical modification calling**
+- **Integrated single-molecule model (default for RNA002)** — signal level,
+  denoised DTW and base-calling evidence in one per-read model, with a
+  calibrated combined site test.
+- **In-memory signal alignment with krill (default)** — no FASTQ, no temporary
+  files; `--signal-backend f5c` remains available.
+- **Three-stage hierarchical modification calling** (the DTW/HMM model: RNA004,
+  or `--read-model dtw-hmm`)
     - **V1** — robust IVT null estimation with coverage-adaptive three-level
       shrinkage (position → local window → global).
     - **V2** — anchored two-component mixture EM with continuous soft gating.
@@ -46,12 +52,15 @@ per-site modification probabilities.
 - **Streaming architecture** — DTW → HMM → aggregation are fused per contig and
   flushed to disk, so peak memory stays bounded regardless of transcriptome size.
 - **Read-ID intersection** — every stage is gated on
-  `reads(BAM) ∩ reads(FASTQ) ∩ reads(BLOW5)` per condition, so `f5c` silently
-  dropping reads absent from the signal file never biases subsampling.
+  `reads(BAM) ∩ reads(BLOW5)` per condition (and the FASTQ with f5c), so reads
+  without signal never bias depth filtering or subsampling.
 - **Resumable** — interrupted runs can be continued with `--resume`, reusing
   per-contig slices already on disk.
 
 ## How it works at a glance
+
+The DTW/HMM model is shown here; the default path for RNA002 is described in the
+[Pipeline Overview](guide/overview.md#integrated-model).
 
 ```mermaid
 flowchart LR

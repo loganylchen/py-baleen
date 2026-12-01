@@ -278,7 +278,7 @@ class TestCalibration:
 class TestIntegratedPipeline:
     """run_pipeline_streaming(read_model='integrated') end to end (fake aligner)."""
 
-    def test_outputs_and_resume(self, tmp_path, monkeypatch) -> None:
+    def test_outputs_and_resume(self, tmp_path, monkeypatch, caplog) -> None:
         import json
         import importlib
 
@@ -328,7 +328,11 @@ class TestIntegratedPipeline:
         assert all(r[c] == "nan" for r in unscored for c in ("mod_ratio", "ci_low", "mean_p_mod", "stoichiometry"))
         # the site table does not depend on whether the read BAM is written
         no_bam = tmp_path / "out_nobam"
-        _pipeline.run_pipeline_streaming(*args, **{**kwargs, "output_dir": no_bam, "write_bam": False})
+        with caplog.at_level("WARNING", logger="baleen.eventalign._pipeline"):
+            _pipeline.run_pipeline_streaming(*args, **{**kwargs, "output_dir": no_bam, "write_bam": False,
+                                                       "read_model": "auto", "run_hmm": False})
+        # "auto" resolved to the integrated model (RNA002 input); HMM options do nothing there
+        assert any("no effect with the integrated read model" in r.message for r in caplog.records)
         assert (no_bam / "site_results.tsv").read_text() == (out_dir / "site_results.tsv").read_text()
         assert not (no_bam / "read_results.bam").exists()
         cal = json.loads((out_dir / "calibration.json").read_text())

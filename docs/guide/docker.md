@@ -12,7 +12,7 @@ repository** `py-baleen`; the variant is a tag **suffix** (`-cpu` / `-gpu`):
 Tags follow `<ref>-<variant>`: `latest-*` is published only from `main`;
 branch and long-SHA tags are published for every build; and semantic-version
 tags (`X.Y.Z-*`, e.g. `1.0.2-gpu`) are published when a `vX.Y.Z` release tag is
-pushed. Both images bundle **f5c v1.6** and set `ENTRYPOINT ["baleen"]` with a
+pushed. Both images bundle **krill** (the default signal backend) and **f5c v1.6** and set `ENTRYPOINT ["baleen"]` with a
 `/data` working directory.
 The GPU image ships f5c's **CPU build** on purpose: Baleen already uses the GPU
 for its CUDA DTW, and running f5c eventalign on the GPU too made the two contend
@@ -63,8 +63,8 @@ data into the container's `/data` working directory:
 docker run --rm \
     -v "$PWD":/data \
     py-baleen:cpu run \
-        --native-bam native.bam --native-fastq native.fq.gz --native-blow5 native.blow5 \
-        --ivt-bam ivt.bam --ivt-fastq ivt.fq.gz --ivt-blow5 ivt.blow5 \
+        --native-bam native.bam --native-blow5 native.blow5 \
+        --ivt-bam ivt.bam --ivt-blow5 ivt.blow5 \
         --ref ref.fa -o results/
 ```
 
@@ -73,8 +73,8 @@ docker run --rm \
 docker run --rm --gpus all \
     -v "$PWD":/data \
     py-baleen:gpu run \
-        --native-bam native.bam --native-fastq native.fq.gz --native-blow5 native.blow5 \
-        --ivt-bam ivt.bam --ivt-fastq ivt.fq.gz --ivt-blow5 ivt.blow5 \
+        --native-bam native.bam --native-blow5 native.blow5 \
+        --ivt-bam ivt.bam --ivt-blow5 ivt.blow5 \
         --ref ref.fa -o results/
 ```
 

@@ -6,6 +6,47 @@ unmodified) control. The core assumption: at an unmodified position the native
 and IVT current signals are interchangeable; at a modified position the native
 signal diverges from the IVT distribution.
 
+There are two ways of turning the signal into calls, chosen with `--read-model`
+(default `auto`: by chemistry):
+
+| | Integrated model | DTW/HMM model |
+|---|---|---|
+| Used for | RNA002 (default) | RNA004 (default), or `--read-model dtw-hmm` |
+| Evidence per read | signal level, denoised DTW distance to the control reads, base-calling errors and quality | shape of the raw signal (pairwise DTW) |
+| Site test | four tests combined, calibrated on the run's empirical null | Fisher's exact test on thresholded read calls |
+| Cost | one cheap DTW pass on block means | pairwise DTW on raw samples (dominates the run time) |
+
+Signal alignment is a separate choice (`--signal-backend`): **krill** (default)
+aligns each read's signal to its own basecalls in memory and projects it to the
+reference through the BAM, without FASTQ or temporary files; **f5c** runs
+`f5c eventalign` against the reference.
+
+## Integrated model { #integrated-model }
+
+1. **Features.** For every read and position: the mean current of the read's
+   samples (after removing the read's own offset), its median DTW distance to the
+   control reads on 5-sample block means, and from the BAM alignment whether the
+   base is a match, mismatch or deletion, whether an insertion follows, and the
+   base quality.
+2. **Single-molecule mixture.** At each site the unmodified distribution `f0` is
+   learned from the IVT reads over the window p−2…p+2 (signal) and p−1…p+1 (base
+   calling); modified reads follow a shifted, wider `f1`. The native reads are
+   fitted as `(1 − π)·f0 + π·f1` by EM, giving each read a posterior
+   P(read modified | site modified) and the site its mixture proportion π.
+3. **Site tests.** Four statistics compare native with IVT reads: the difference
+   in mean posterior, a signal-level distance test, a DTW distance test and a
+   base-calling error test. They are combined into one z-score.
+4. **Calibration.** Most sites of a run are unmodified, so the null of the
+   combined score is estimated from the run itself. This gives `pvalue` / `padj`
+   and, through the local false-discovery rate, P(site modified).
+5. **Read calls.** P(read modified) = P(site modified) × P(read modified | site
+   modified), written to the mod-BAM; the site table reports the same model
+   (see [Outputs](outputs.md#site_results-integrated)).
+
+The rest of this page describes the DTW/HMM model.
+
+## DTW/HMM model
+
 ```mermaid
 flowchart TD
     subgraph Input

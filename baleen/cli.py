@@ -66,11 +66,11 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
     req.add_argument("--ref", required=True, help="Reference FASTA file")
     req.add_argument(
         "--native-fastq", default=None,
-        help="Native FASTQ file (needed only with --signal-backend f5c)",
+        help="Native FASTQ file (only for --signal-backend f5c)",
     )
     req.add_argument(
         "--ivt-fastq", default=None,
-        help="IVT control FASTQ file (needed only with --signal-backend f5c)",
+        help="IVT control FASTQ file (only for --signal-backend f5c)",
     )
 
     # Output
@@ -173,24 +173,24 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Per-read P(mod) threshold for counting a read as modified (default: 0.9)",
     )
     pipe.add_argument(
-        "--read-model", choices=["dtw-hmm", "integrated", "auto"], default="dtw-hmm",
-        help="Per-read model. 'dtw-hmm' (default): DTW/kNN/HMM probabilities and the "
-             "Fisher site test. 'integrated' (RNA002 only): single-molecule model on "
+        "--read-model", choices=["auto", "integrated", "dtw-hmm"], default="auto",
+        help="Per-read model. 'auto' (default): integrated for RNA002, dtw-hmm "
+             "for RNA004. 'integrated' (RNA002 only): single-molecule model on "
              "signal level + denoised DTW + base calling, with a calibrated combined "
-             "site test, instead of the DTW/HMM stages (much faster: no raw-sample "
-             "pairwise DTW); all columns of site_results.tsv come from this model and "
-             "more are added. "
-             "'auto': integrated for RNA002, dtw-hmm otherwise.",
+             "site test; the DTW/HMM stages (and their raw-sample pairwise DTW) are "
+             "not run, and the HMM options have no effect. 'dtw-hmm': the DTW/kNN/HMM "
+             "probabilities and the Fisher site test.",
     )
 
     # Signal alignment
     sig = parser.add_argument_group("signal alignment")
     sig.add_argument(
-        "--signal-backend", choices=["f5c", "krill"], default="f5c",
-        help="How raw signal is aligned to reference positions. 'f5c' "
-             "(default): f5c eventalign against the reference. 'krill': in "
-             "memory, each read against its own basecalls, projected through "
-             "the BAM alignment; needs no FASTQ and writes no temporary files.",
+        "--signal-backend", choices=["krill", "f5c"], default="krill",
+        help="How raw signal is aligned to reference positions. 'krill' "
+             "(default): in memory, each read against its own basecalls, "
+             "projected through the BAM alignment; needs no FASTQ and writes no "
+             "temporary files (direct RNA only). 'f5c': f5c eventalign against "
+             "the reference; needs --native-fastq/--ivt-fastq.",
     )
     sig.add_argument(
         "--chemistry", choices=["auto", "rna002", "rna004"], default="auto",
@@ -293,7 +293,7 @@ def _validate_input_files(args: argparse.Namespace) -> None:
     FASTQs are required (and checked) only for the f5c backend; when given
     with the krill backend they are still checked but otherwise unused.
     """
-    backend = getattr(args, "signal_backend", "f5c")
+    backend = getattr(args, "signal_backend", "krill")
     if backend == "f5c":
         for attr, arg_name in (("native_fastq", "--native-fastq"), ("ivt_fastq", "--ivt-fastq")):
             if getattr(args, attr, None) is None:

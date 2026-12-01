@@ -4,6 +4,53 @@ This page summarises notable changes by theme; see the
 [full commit history](https://github.com/loganylchen/py-baleen/commits/main) for
 detail.
 
+## Unreleased — integrated single-molecule model and krill by default
+
+**Defaults changed: results for RNA002 data differ from v1.0.x.** The previous
+behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
+
+### Changes
+
+- **krill is the default signal backend** (`--signal-backend krill`). Each read's
+  signal is aligned in memory to its own basecalls and projected to the reference
+  through the BAM: no FASTQ inputs, no temporary eventalign files. `--native-fastq`
+  / `--ivt-fastq` are now only needed with `--signal-backend f5c`. krill must be
+  installed from its own index (see [Installation](installation.md)); the Docker
+  images include it. With the DTW/HMM model, krill was within 0.01 AUROC of f5c
+  or better in 14 of 15 comparisons (rRNA mixtures, HEK293T m6A, RNA004
+  mitochondrial rRNA; mean +0.017 on rRNA) and gave a median 12% more reads at
+  known rRNA sites.
+- **New `--read-model`, default `auto`**: the *integrated* single-molecule model
+  for RNA002, the DTW/HMM model for RNA004. The integrated model scores each read
+  from its signal level, a denoised DTW distance to the control reads and its
+  base-calling errors, and tests sites with a calibrated combination of four
+  statistics. On 48 rRNA mixture comparisons site AUROC rose from 0.90 to 0.95
+  (*E. coli*) and 0.84 to 0.94 (yeast), most at low stoichiometry. On HEK293T m6A
+  (WT vs METTL3-KO, one replicate pair) it reaches 0.725 over 36,496 labelled
+  sites; on the 1,513 sites where the DTW/HMM model had been run, 0.74 against
+  0.63.
+- **The integrated model does not run the DTW/HMM stages**, so the raw-sample
+  pairwise DTW — 71% of the run time of a 550-read contig when profiled — is
+  gone; `--hmm-params`, `--no-hmm` and `--legacy-scoring` have no effect there.
+- **Output with the integrated model**: the 13 site columns keep their names
+  but come from the new model (`pvalue`/`padj`: combined test; `stoichiometry`:
+  expected fraction of modified reads; `effect_size`: mean rather than median
+  difference), and ten columns are added (`pi_sm`, `llr_sm`, `p_site_sm`, the four
+  component z-scores, `z_combined`, `n_sm_native`, `n_sm_ivt`). Read calls in the
+  mod-BAM are P(site modified) × P(read modified | site modified). A
+  `calibration.json` records the run-level calibration. See
+  [Outputs](guide/outputs.md#site_results-integrated).
+- `--chemistry` (default `auto`, from the BLOW5 sampling rate) and
+  `--align-threads`. With `--signal-backend f5c` on RNA004 data, `--pore rna004`
+  is now passed to f5c.
+
+### Fixes
+
+- The documentation gave `position` as 0-based; it is 1-based (the centre of the
+  k-mer), as it always was.
+- `--resume` now also compares the schema version of a prior run's parameters
+  and counts the sites of resumed contigs from header-less per-contig slices.
+
 ## v1.0.2 — CPU f5c in the GPU image; versioned image tags
 
 Packaging/infrastructure release. Detection results are unchanged.
