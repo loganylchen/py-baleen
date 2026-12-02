@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import numpy as np
@@ -217,7 +218,8 @@ class TestCalibration:
         cal = fit_calibration(llr, mp, zf, zd, ze)
         assert cal.mode == "empirical" and cal.lfdr_grid
         assert (cal.n_sites, cal.n_fitted, cal.n_reference) == (n, fitted, n)
-        assert cal.meanpost_center == (0.0, 0.1)          # too few fits: fixed centre for that component
+        assert cal.meanpost_center is None                 # too few fits: the posterior difference is left out
+        assert np.isnan(apply_calibration(cal, llr, mp, zf, zd, ze)["z_meanpost"]).all()
         assert cal.combined_null[1] > 1.2                 # the inflated spread is learned from the data
         few = fit_calibration(llr[:100], mp[:100], zf[:100], zd[:100], ze[:100])
         assert few.mode == "fallback" and not few.lfdr_grid
@@ -314,6 +316,74 @@ class TestCalibration:
         np.testing.assert_allclose(_non_increasing(np.array([0.3, 1.0, 1.0]), np.array([1.0, 0.0, 0.0])), [0.3, 0.3, 0.3])
         np.testing.assert_allclose(_non_increasing(np.array([0.3, 1.0]), np.zeros(2)), [1.0, 1.0])
 
+    @staticmethod
+    def _depth_null(rng: np.random.Generator, n: int):
+        """Unmodified sites over a wide depth range: the posterior difference has a positive offset that
+        decays with depth and a spread ~ 1/sqrt(depth), as in real runs."""
+        nn = np.exp(rng.uniform(np.log(5), np.log(300), n)).round()
+        ni = np.exp(rng.uniform(np.log(5), np.log(300), n)).round()
+        neff = 1 / (1 / nn + 1 / ni)
+        mp = 0.6 / np.sqrt(neff) + rng.normal(0, 1, n) * 0.5 / np.sqrt(neff)
+        zf, zd, ze = (rng.normal(0, 1, n) for _ in range(3))
+        return rng.chisquare(3, n), mp, zf, zd, ze, nn, ni, neff
+
+    def test_posterior_difference_is_calibrated_at_every_depth(self) -> None:
+        rng = np.random.default_rng(14)
+        llr, mp, zf, zd, ze, nn, ni, neff = self._depth_null(rng, 20_000)
+        cal = fit_calibration(llr, mp, zf, zd, ze, n_native=nn, n_ivt=ni)
+        out = apply_calibration(cal, llr, mp, zf, zd, ze, n_native=nn, n_ivt=ni)
+        assert len(cal.meanpost_offset) > 10 and np.all(np.diff(cal.meanpost_offset_log_depth) > 0)
+        for lo, hi in ((0, 6), (6, 15), (15, 40), (40, 1e9)):
+            band = (neff >= lo) & (neff < hi)
+            z = out["z_meanpost"][band]
+            assert abs(np.median(z)) < 0.15 and 0.85 < 1.4826 * np.median(np.abs(z - np.median(z))) < 1.15
+            assert np.mean(out["pvalue"][band] < 0.01) < 0.02
+        assert (out["padj"] < 0.05).sum() == 0
+        # without the read counts (one scale for all depths) the shallow sites dominate the tail
+        flat = apply_calibration(fit_calibration(llr, mp, zf, zd, ze), llr, mp, zf, zd, ze)
+        shallow = neff < 6
+        assert np.mean(flat["pvalue"][shallow] < 0.01) > 3 * np.mean(out["pvalue"][shallow] < 0.01)
+        # the calibration round-trips through JSON
+        again = Calibration.from_dict(json.loads(json.dumps(cal.to_dict())))
+        assert again == cal
+        np.testing.assert_allclose(again.meanpost_z(mp, nn, ni), out["z_meanpost"])
+
+    def test_modified_sites_are_found_at_every_depth(self) -> None:
+        rng = np.random.default_rng(15)
+        llr, mp, zf, zd, ze, nn, ni, neff = self._depth_null(rng, 20_000)
+        shallow = np.flatnonzero(neff < 8)[:100]
+        deep = np.flatnonzero(neff > 60)[:100]
+        for idx in (shallow, deep):
+            mp[idx] += 0.5          # half of the native reads modified
+            for z in (zf, zd):
+                z[idx] += 3.0
+        out = apply_calibration(fit_calibration(llr, mp, zf, zd, ze, n_native=nn, n_ivt=ni),
+                                llr, mp, zf, zd, ze, n_native=nn, n_ivt=ni)
+        # the same shift is stronger evidence with more reads
+        assert np.median(out["z_meanpost"][deep]) > np.median(out["z_meanpost"][shallow]) > 1.0
+        assert np.mean(out["padj"][deep] < 0.05) > 0.9
+        assert np.mean(out["padj"][shallow] < 0.05) > 0.6
+        others = np.setdiff1d(np.arange(len(mp)), np.concatenate([shallow, deep]))
+        assert np.mean(out["padj"][others] < 0.05) < 0.001
+        # one scale for all depths gives the deep sites too little weight
+        flat = apply_calibration(fit_calibration(llr, mp, zf, zd, ze), llr, mp, zf, zd, ze)
+        assert np.mean(flat["padj"][deep] < 0.05) < np.mean(out["padj"][deep] < 0.05) - 0.1
+
+    def test_depth_offset_curve_merges_tied_depths(self) -> None:
+        rng = np.random.default_rng(16)
+        n = 5_000
+        nn = np.full(n, 20.0); ni = np.full(n, 20.0)
+        nn[:200] = 100.0; ni[:200] = 100.0
+        mp = rng.normal(0.1, 0.05, n)
+        mp[:200] = rng.normal(0.02, 0.02, 200)       # the deep sites have their own, smaller offset
+        cal = fit_calibration(np.ones(n), mp, rng.normal(0, 1, n), rng.normal(0, 1, n), rng.normal(0, 1, n),
+                              n_native=nn, n_ivt=ni)
+        assert len(cal.meanpost_offset) == 2 and np.all(np.diff(cal.meanpost_offset_log_depth) > 0)
+        assert cal.meanpost_offset == pytest.approx([0.1, 0.02], abs=0.01)
+        z = cal.meanpost_z(mp, nn, ni)
+        assert np.isfinite(z).all()
+        assert abs(np.median(z[:200])) < 0.2 and abs(np.median(z[200:])) < 0.1   # each depth centred on its own offset
+
     def test_missing_components(self) -> None:
         cal = fit_calibration(np.ones(10), np.zeros(10), np.zeros(10), np.zeros(10), np.zeros(10))
         nan = np.array([np.nan])
@@ -390,7 +460,7 @@ class TestIntegratedPipeline:
         assert (no_bam / "site_results.tsv").read_text() == (out_dir / "site_results.tsv").read_text()
         assert not (no_bam / "read_results.bam").exists()
         cal = json.loads((out_dir / "calibration.json").read_text())
-        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-3"  # tiny run
+        assert cal["mode"] == "fallback" and cal["model_version"] == "sm-4"  # tiny run
         with pysam.AlignmentFile(str(out_dir / "read_results.bam")) as bam:
             tagged = [a for a in bam.fetch() if a.has_tag("ML")]
         assert tagged
@@ -407,6 +477,21 @@ class TestIntegratedPipeline:
         fingerprint["params"]["raw_format_version"] = 1
         params.write_text(json.dumps(fingerprint))
         with pytest.raises(RuntimeError, match="raw_format_version"):
+            _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
+        # raw files of model versions sm-2 / sm-3 (fingerprint without a scoring version) are reused:
+        # only the run-level calibration differs, and it is redone on every run
+        fingerprint["params"]["raw_format_version"] = 2
+        assert fingerprint["params"].pop("scoring_version") == 1
+        for legacy in ("sm-2", "sm-3"):
+            params.write_text(json.dumps({**fingerprint, "params": {**fingerprint["params"], "model_version": legacy}}))
+            (out_dir / "calibration.json").unlink()
+            _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
+            assert (out_dir / "site_results.tsv").read_text() == before
+            assert json.loads((out_dir / "calibration.json").read_text())["model_version"] == "sm-4"
+            assert json.loads(params.read_text())["params"]["scoring_version"] == 1
+        # ... but not those of older ones
+        params.write_text(json.dumps({**fingerprint, "params": {**fingerprint["params"], "model_version": "sm-1"}}))
+        with pytest.raises(RuntimeError, match="scoring_version"):
             _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
 
     def test_unknown_read_model_is_rejected(self, tmp_path) -> None:

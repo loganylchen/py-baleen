@@ -9,13 +9,23 @@ fewer reads and components, many of them score exactly 0, and a
 transcriptome-wide run has a great many of them.  (When a run has too few
 fitted sites, all scored sites are the reference.)
 
-- **combined statistic**: the read-posterior difference is robustly
-  standardised across sites (median / MAD) and combined with the all-read
+- **combined statistic**: the read-posterior difference is put on a common
+  scale across read depths (see below) and combined with the all-read
   z-scores by Stouffer's method (correcting for the correlation between the
   two signal tests); the result is calibrated against its own empirical
   null (central matching: ``N(m, s)`` fitted to the central quantiles,
   robust to the right tail of modified sites) before converting to
   p-values, then Benjamini-Hochberg over all sites.
+- **posterior difference across depths**: at an unmodified site the
+  difference between the mean native and the mean control posterior is
+  positive (the mixture is fitted to the native reads and ``f0`` to the
+  control reads), and both this offset and the spread shrink as the number
+  of reads grows.  The offset is estimated as a smooth function of the
+  effective number of reads ``n = 1 / (1/n_native + 1/n_control)`` (median
+  in equal-count depth bins, interpolated in ``log n``) and subtracted; the
+  remainder is multiplied by ``sqrt(n)`` and robustly standardised (median /
+  MAD).  With too few fitted sites to estimate the offset the component is
+  left out.
 - **site gate**: the local false-discovery rate of the calibrated combined
   statistic gives ``P(site modified) = 1 - lfdr``, so the gate and
   ``pvalue`` / ``padj`` are two readings of the same test.  Read calls are
@@ -23,18 +33,24 @@ fitted sites, all scored sites are the reference.)
   uses a kernel no narrower than ``_MIN_BANDWIDTH`` and is made
   non-increasing by isotonic regression.
 
-  (Up to model version ``sm-1`` the gate was the lfdr of ``sqrt(LLR)`` of
-  the mixture model.  Its null has a heavy right tail that central matching
-  does not capture: in runs without any modification 6-10% of the sites got
+Earlier model versions, and why they changed:
+
+- ``sm-1``: the gate was the lfdr of ``sqrt(LLR)`` of the mixture model.  Its
+  null has a heavy right tail that central matching does not capture: in
+  runs without any modification 6-10% of the sites got
   ``P(site modified) > 0.5``, against 0.5% with the combined statistic.
-  In ``sm-2`` the null and the curve were estimated on all scored sites and
-  the curve was made monotone with a running minimum.  In a
+- ``sm-2``: the null and the lfdr curve were estimated on all scored sites
+  and the curve was made monotone with a running minimum.  In a
   transcriptome-wide run 4% of the sites are too shallow for any test and
   score exactly 0; that pile-up, resolved by the narrow kernel of a large
   run, dipped the curve just above the null centre and the running minimum
   carried the dip to every higher score: 43% of the sites got
   ``P(site modified) > 0.5``.  The shallow sites also narrowed the null by
-  3%, which made the p-values of the other sites too small.)
+  3%, which made the p-values of the other sites too small.
+- ``sm-3``: the posterior difference was standardised with one median / MAD
+  for all depths.  In a run where both samples are control reads it was
+  far too spread at low depth (223 sites called, 220 of them with fewer
+  than 20 native reads) and contributed almost nothing at high depth.
 
 When a run has too few scored sites for an empirical null, fixed constants
 are used instead (``calibration_mode = "fallback"``).
@@ -42,8 +58,9 @@ are used instead (``calibration_mode = "fallback"``).
 Public API
 ----------
 - ``Calibration``
-- ``fit_calibration(llr, meanpost_diff, z_feat, z_dtw, z_err)``
+- ``fit_calibration(llr, meanpost_diff, z_feat, z_dtw, z_err, n_native=..., n_ivt=...)``
 - ``apply_calibration(cal, ...)``
+- ``effective_reads(n_native, n_ivt)``
 """
 
 from __future__ import annotations
@@ -64,7 +81,6 @@ COMPONENT_CORRELATION = 0.35
 # the sites unmodified, modified sites centred at z = 3 (P(site) = 0.5 at
 # z ~ 2.5).
 _FALLBACK_COMBINED = (0.0, 1.0)
-_FALLBACK_MEANPOST = (0.0, 0.1)
 _FALLBACK_PI0 = 0.95
 _FALLBACK_ALT_MEAN = 3.0
 # The empirical null is a normal fitted to these central quantiles.  When
@@ -79,6 +95,10 @@ _LFDR_GRID = 2000
 # so that a few extreme sites cannot stretch the grid and blur it where the
 # other sites are.  Below the range the lfdr is 1, above it 0.
 _LFDR_RANGE = (-8.0, 12.0)
+# Depth bins for the null offset of the posterior difference: equal-count
+# bins of at least this many fitted sites, at most _MAX_DEPTH_BINS of them.
+_MIN_SITES_PER_DEPTH_BIN = 200
+_MAX_DEPTH_BINS = 40
 # Kernel bandwidth floor, in null standard deviations.  The rule-of-thumb
 # bandwidth shrinks with the number of sites; below this the curve would
 # resolve structure finer than the test itself (repeated or quantised
@@ -87,6 +107,48 @@ _MIN_BANDWIDTH = 0.1
 # The kernel estimate is computed from counts on a lattice this many times
 # finer than the bandwidth (its cost then does not grow with the run).
 _BINS_PER_BANDWIDTH = 50
+
+
+def effective_reads(
+    n_native: Optional[NDArray[np.float64]], n_ivt: Optional[NDArray[np.float64]], size: int
+) -> NDArray[np.float64]:
+    """``1 / (1/n_native + 1/n_ivt)`` per site (counts below 1 count as 1).
+
+    Without counts every site gets the same value, i.e. no depth correction.
+    """
+    if n_native is None or n_ivt is None:
+        return np.ones(size)
+    nn = np.clip(np.asarray(n_native, dtype=np.float64), 1.0, None)
+    ni = np.clip(np.asarray(n_ivt, dtype=np.float64), 1.0, None)
+    with np.errstate(invalid="ignore"):
+        return 1.0 / (1.0 / nn + 1.0 / ni)
+
+
+def _depth_offset_curve(
+    values: NDArray[np.float64], depth: NDArray[np.float64]
+) -> tuple[list[float], list[float]]:
+    """Median of ``values`` in equal-count bins of ``log(depth)``.
+
+    Returns the bin centres (median ``log(depth)`` of each bin, strictly
+    increasing: bins that share a centre are merged) and the bin medians.
+    """
+    order = np.argsort(depth, kind="stable")
+    x, y = np.log(depth[order]), values[order]
+    n_bins = int(np.clip(len(x) // _MIN_SITES_PER_DEPTH_BIN, 1, _MAX_DEPTH_BINS))
+    groups: list[NDArray[np.intp]] = []
+    for part in np.array_split(np.arange(len(x)), n_bins):
+        if groups and np.median(x[part]) <= np.median(x[groups[-1]]):
+            groups[-1] = np.concatenate([groups[-1], part])
+        else:
+            groups.append(part)
+    return ([float(np.median(x[g])) for g in groups], [float(np.median(y[g])) for g in groups])
+
+
+def _robust_scale(values: NDArray[np.float64]) -> tuple[float, float]:
+    """Median and MAD-based sd (falling back to the sd, then 1)."""
+    med = float(np.median(values))
+    mad = float(1.4826 * np.median(np.abs(values - med)))
+    return med, (mad or float(values.std()) or 1.0)
 
 
 def null_fit(values: NDArray[np.float64]) -> tuple[float, float]:
@@ -176,7 +238,12 @@ class Calibration:
     n_fitted: int
     """Sites where the single-molecule mixture could be fitted."""
     combined_null: tuple[float, float]
-    meanpost_center: tuple[float, float]
+    meanpost_center: Optional[tuple[float, float]]
+    """Median and sd of the depth-corrected posterior difference; ``None``
+    when the component is left out (too few fitted sites)."""
+    meanpost_offset_log_depth: list[float] = field(default_factory=list)
+    meanpost_offset: list[float] = field(default_factory=list)
+    """Null offset of the posterior difference at these ``log`` effective read counts."""
     lfdr_grid: list[float] = field(default_factory=list)
     lfdr_values: list[float] = field(default_factory=list)
     correlation: float = COMPONENT_CORRELATION
@@ -190,8 +257,28 @@ class Calibration:
     def from_dict(cls, d: dict) -> "Calibration":
         d = dict(d)
         for k in ("combined_null", "meanpost_center"):
-            d[k] = tuple(d[k])
+            if d.get(k) is not None:
+                d[k] = tuple(d[k])
         return cls(**d)
+
+    def meanpost_z(
+        self,
+        meanpost_diff: NDArray[np.float64],
+        n_native: Optional[NDArray[np.float64]] = None,
+        n_ivt: Optional[NDArray[np.float64]] = None,
+    ) -> NDArray[np.float64]:
+        """The posterior-difference component on the common scale (NaN if left out)."""
+        diff = np.asarray(meanpost_diff, dtype=np.float64)
+        if self.meanpost_center is None:
+            return np.full(len(diff), np.nan)
+        depth = effective_reads(n_native, n_ivt, len(diff))
+        offset = np.zeros(len(diff))
+        if self.meanpost_offset:
+            ok = np.isfinite(depth)
+            offset[ok] = np.interp(np.log(depth[ok]), self.meanpost_offset_log_depth, self.meanpost_offset)
+        c, s = self.meanpost_center
+        with np.errstate(invalid="ignore"):
+            return ((diff - offset) * np.sqrt(depth) - c) / s
 
     def site_probability(self, combined: NDArray[np.float64]) -> NDArray[np.float64]:
         """P(site modified) from the combined z (0 where it is missing)."""
@@ -213,6 +300,8 @@ class Calibration:
         z_feat: NDArray[np.float64],
         z_dtw: NDArray[np.float64],
         z_err: NDArray[np.float64],
+        n_native: Optional[NDArray[np.float64]] = None,
+        n_ivt: Optional[NDArray[np.float64]] = None,
     ) -> NDArray[np.float64]:
         """Stouffer combination of the four components.
 
@@ -221,8 +310,7 @@ class Calibration:
         ``sqrt(k + 2 * rho)`` when both are present, ``sqrt(k)`` otherwise.
         Missing components contribute 0; a site with none at all gets NaN.
         """
-        c, s = self.meanpost_center
-        z_mp = (np.asarray(meanpost_diff, dtype=np.float64) - c) / s
+        z_mp = self.meanpost_z(meanpost_diff, n_native, n_ivt)
         comps = np.vstack([z_mp, z_feat, z_dtw, z_err]).astype(np.float64)
         present = np.isfinite(comps)
         k = present.sum(0)
@@ -248,25 +336,31 @@ def fit_calibration(
     z_dtw: NDArray[np.float64],
     z_err: NDArray[np.float64],
     *,
+    n_native: Optional[NDArray[np.float64]] = None,
+    n_ivt: Optional[NDArray[np.float64]] = None,
     min_sites: int = MIN_SITES_FOR_EMPIRICAL_NULL,
 ) -> Calibration:
-    """Fit the run-level calibration from all sites' raw statistics."""
+    """Fit the run-level calibration from all sites' raw statistics.
+
+    ``n_native`` / ``n_ivt`` are the reads used by the single-molecule model
+    at each site; without them the posterior difference is not corrected
+    for depth.
+    """
     llr = np.asarray(llr, dtype=np.float64)
     mp = np.asarray(meanpost_diff, dtype=np.float64)
-    mp_ok = mp[np.isfinite(mp)]
     n_fitted = int(np.isfinite(llr).sum())
-    # The posterior difference needs enough mixture fits to be standardised
-    # empirically; the all-read components exist without a fit, so the null of
-    # the combined statistic is decided separately, on its own count.
-    if len(mp_ok) >= min_sites:
-        med = float(np.median(mp_ok))
-        mad = float(1.4826 * np.median(np.abs(mp_ok - med))) or float(mp_ok.std()) or 1.0
-        center = (med, mad)
-    else:
-        center = _FALLBACK_MEANPOST
     cal = Calibration(mode="fallback", n_sites=0, n_fitted=n_fitted,
-                      combined_null=_FALLBACK_COMBINED, meanpost_center=center)
-    comb = cal.combined_z(mp, z_feat, z_dtw, z_err)
+                      combined_null=_FALLBACK_COMBINED, meanpost_center=None)
+    # The posterior difference needs enough mixture fits to estimate its null
+    # offset and spread; the all-read components exist without a fit, so the
+    # null of the combined statistic is decided separately, on its own count.
+    depth = effective_reads(n_native, n_ivt, len(mp))
+    mp_fit = np.isfinite(mp) & np.isfinite(depth)
+    if mp_fit.sum() >= min_sites:
+        cal.meanpost_offset_log_depth, cal.meanpost_offset = _depth_offset_curve(mp[mp_fit], depth[mp_fit])
+        cal.meanpost_center = (0.0, 1.0)
+        cal.meanpost_center = _robust_scale(cal.meanpost_z(mp, n_native, n_ivt)[mp_fit])
+    comb = cal.combined_z(mp, z_feat, z_dtw, z_err, n_native, n_ivt)
     scored = np.isfinite(comb)
     cal.n_sites = int(scored.sum())
     reference = comb[scored & np.isfinite(mp)]
@@ -295,16 +389,20 @@ def apply_calibration(
     z_dtw: NDArray[np.float64],
     z_err: NDArray[np.float64],
     *,
+    n_native: Optional[NDArray[np.float64]] = None,
+    n_ivt: Optional[NDArray[np.float64]] = None,
     padj_scope: Optional[NDArray[np.bool_]] = None,
 ) -> dict[str, NDArray[np.float64]]:
-    """Per-site calibrated outputs: ``p_site``, ``z_combined``, ``pvalue``, ``padj``.
+    """Per-site calibrated outputs: ``p_site``, ``z_combined``, ``z_meanpost``, ``pvalue``, ``padj``.
 
     ``padj`` is BH over all given sites (``padj_scope`` may restrict which
-    sites enter the correction; the others get ``padj = 1``).
+    sites enter the correction; the others get ``padj = 1``).  Pass the same
+    read counts as to :func:`fit_calibration`.
     """
-    comb = cal.combined_z(meanpost_diff, z_feat, z_dtw, z_err)
+    comb = cal.combined_z(meanpost_diff, z_feat, z_dtw, z_err, n_native, n_ivt)
     p = cal.pvalues(comb)
     padj = np.ones(len(p))
     scope = np.ones(len(p), dtype=bool) if padj_scope is None else padj_scope
     padj[scope] = benjamini_hochberg(p[scope])
-    return {"p_site": cal.site_probability(comb), "z_combined": comb, "pvalue": p, "padj": padj}
+    return {"p_site": cal.site_probability(comb), "z_combined": comb,
+            "z_meanpost": cal.meanpost_z(meanpost_diff, n_native, n_ivt), "pvalue": p, "padj": padj}

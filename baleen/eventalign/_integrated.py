@@ -33,7 +33,7 @@ fitted (too few reads).  The extra columns are
 
 Public API
 ----------
-- ``MODEL_VERSION``
+- ``MODEL_VERSION``, ``SCORING_VERSION``
 - ``write_raw_outputs(...)``
 - ``read_call_summaries(...)``
 - ``finalise_run(...)``
@@ -65,7 +65,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MODEL_VERSION = "sm-3"  # sm-2: site gate from the combined statistic; sm-3: its lfdr curve made robust
+# Version of the run-level calibration (written to calibration.json; see
+# baleen.eventalign._calibration for the history).  It is not part of the
+# resume fingerprint: every run, resumed or not, calibrates from the raw files.
+MODEL_VERSION = "sm-4"
+# Version of the per-contig scoring that produces the raw files (features,
+# single-molecule mixture, site tests).  Part of the resume fingerprint.
+# Unchanged from model versions sm-2 and sm-3, whose raw files it accepts.
+SCORING_VERSION = 1
 # Layout of the raw per-contig files; part of the resume fingerprint, so a
 # run started with another layout is rejected before any contig is processed.
 RAW_FORMAT_VERSION = 2
@@ -256,15 +263,15 @@ def finalise_run(
         return np.concatenate(parts) if parts else np.zeros(0)
 
     llr, mp_, zf, zd, ze = (cat(n) for n in ("llr_sm", "meanpost_diff", "z_feat", "z_dtw", "z_err"))
-    cal = fit_calibration(llr, mp_, zf, zd, ze)
-    out = apply_calibration(cal, llr, mp_, zf, zd, ze)
+    depth = {"n_native": cat("n_sm_native"), "n_ivt": cat("n_sm_ivt")}
+    cal = fit_calibration(llr, mp_, zf, zd, ze, **depth)
+    out = apply_calibration(cal, llr, mp_, zf, zd, ze, **depth)
     with (Path(output_dir) / CALIBRATION_FILENAME).open("w") as fh:
         json.dump({"model_version": MODEL_VERSION, **cal.to_dict()}, fh, indent=1)
     logger.info(
         "Integrated model calibration: %s over %d sites, %d with a mixture fit (combined null %.3f±%.3f)",
         cal.mode, cal.n_sites, cal.n_fitted, *cal.combined_null,
     )
-    c_mp, s_mp = cal.meanpost_center
 
     results: list[tuple[str, Path, Optional[Path]]] = []
     bam_jobs = []
@@ -298,7 +305,7 @@ def finalise_run(
                     _fmt(cols["pi_sm"][i], ".6f"),
                     _fmt(cols["llr_sm"][i], ".6g"),
                     _fmt(p_site[i], ".6f"),
-                    _fmt((cols["meanpost_diff"][i] - c_mp) / s_mp, ".6f"),
+                    _fmt(out["z_meanpost"][sl][i], ".6f"),
                     _fmt(cols["z_feat"][i], ".6f"),
                     _fmt(cols["z_dtw"][i], ".6f"),
                     _fmt(cols["z_err"][i], ".6f"),
