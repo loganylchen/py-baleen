@@ -63,7 +63,7 @@ baleen aggregate --help
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--signal-backend` | `krill` | `krill`: in-memory alignment of each read's signal to its own basecalls, projected through the BAM (direct RNA only; no FASTQ). `f5c`: `f5c eventalign` against the reference. |
-| `--read-model` | `auto` | `auto`: `integrated` for RNA002, `dtw-hmm` for RNA004. `integrated` (RNA002 only): single-molecule model and combined site test. `dtw-hmm`: DTW → HMM → Fisher test. See [Pipeline Overview](overview.md). |
+| `--read-model` | `auto` | `auto`: `integrated` for RNA002, `dtw-hmm` for RNA004. `integrated` (validated for RNA002, experimental on RNA004 — a warning is logged): single-molecule model and combined site test. `dtw-hmm`: DTW → HMM → Fisher test. See [Pipeline Overview](overview.md). |
 | `--chemistry` | `auto` | `rna002` or `rna004`; `auto` reads the sampling rate of the BLOW5 files. |
 | `--align-threads` | CPUs / `--threads` | krill aligner threads per worker. |
 

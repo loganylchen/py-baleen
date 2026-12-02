@@ -176,7 +176,7 @@ def _add_run_args(parser: argparse.ArgumentParser) -> None:
     pipe.add_argument(
         "--read-model", choices=["auto", "integrated", "dtw-hmm"], default="auto",
         help="Per-read model. 'auto' (default): integrated for RNA002, dtw-hmm "
-             "for RNA004. 'integrated' (RNA002 only): single-molecule model on "
+             "for RNA004. 'integrated' (validated for RNA002, experimental on RNA004): single-molecule model on "
              "signal level + denoised DTW + base calling, with a calibrated combined "
              "site test; the DTW/HMM stages (and their raw-sample pairwise DTW) are "
              "not run, and the HMM options have no effect. 'dtw-hmm': the DTW/kNN/HMM "
