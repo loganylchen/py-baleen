@@ -40,6 +40,11 @@ behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
   mod-BAM are P(site modified) × P(read modified | site modified). A
   `calibration.json` records the run-level calibration. See
   [Outputs](guide/outputs.md#site_results-integrated).
+- With the integrated model, `--resume` redoes the run-level calibration from the
+  per-contig files every time; the resume fingerprint records the version of the
+  per-contig scoring instead of the model version, so a run whose contigs were
+  scored by an earlier version with the same scoring is finished, or re-finalised,
+  with the current calibration.
 - `--chemistry` (default `auto`, from the BLOW5 sampling rate) and
   `--align-threads`. With `--signal-backend f5c` on RNA004 data, `--pore rna004`
   is now passed to f5c.

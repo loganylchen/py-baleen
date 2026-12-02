@@ -44,7 +44,7 @@ baleen aggregate --help
 | `--threads` | `8` | Parallel workers for contig processing. |
 | `--target` | — | Contig name, comma-separated list, or path to a file with one contig per line. |
 | `--keep-intermediate` | off | Keep the per-contig intermediate directory after merge. |
-| `--resume` | off | Reuse per-contig slices under `<output_dir>/per_contig/`. Aborts if the saved parameter fingerprint disagrees; starts fresh if missing. |
+| `--resume` | off | Reuse per-contig slices under `<output_dir>/per_contig/`. Aborts if the saved parameter fingerprint disagrees; starts fresh if missing. With the integrated model the run-level calibration is always redone from the per-contig files, so a run started by an earlier Baleen version is finished with the current calibration. |
 | `--no-subsample` | off | Disable per-condition, per-contig read subsampling. |
 | `--subsample-n` | `300` | Max reads per condition per contig. |
 | `--legacy-scoring` | off | Per-position EM calibration (less sensitive at low stoichiometry). |

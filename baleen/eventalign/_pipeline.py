@@ -378,17 +378,33 @@ def _compute_resume_fingerprint(
             "backend_version": backend_version,
             "dtw_version": dtw_version,
             "read_model": str(read_model),
-            "model_version": _integrated_versions()[0] if read_model == "integrated" else None,
+            "scoring_version": _integrated_versions()[0] if read_model == "integrated" else None,
             "raw_format_version": _integrated_versions()[1] if read_model == "integrated" else None,
         },
     }
 
 
-def _integrated_versions() -> tuple[str, int]:
-    """Model version and raw per-contig file layout of the integrated read model."""
-    from baleen.eventalign._integrated import MODEL_VERSION, RAW_FORMAT_VERSION
+def _integrated_versions() -> tuple[int, int]:
+    """Scoring version and raw per-contig file layout of the integrated read model."""
+    from baleen.eventalign._integrated import RAW_FORMAT_VERSION, SCORING_VERSION
 
-    return MODEL_VERSION, RAW_FORMAT_VERSION
+    return SCORING_VERSION, RAW_FORMAT_VERSION
+
+
+# Fingerprints written before the scoring version existed stored the model
+# version instead; these model versions scored contigs exactly like scoring
+# version 1 (they differ only in the run-level calibration).
+_LEGACY_MODEL_SCORING = {"sm-2": 1, "sm-3": 1}
+
+
+def _upgrade_legacy_fingerprint(prior: dict) -> dict:
+    """Map a stored ``model_version`` to the ``scoring_version`` it implies."""
+    params = dict(prior.get("params") or {})
+    if "model_version" in params and "scoring_version" not in params:
+        legacy = params.pop("model_version")
+        params["scoring_version"] = _LEGACY_MODEL_SCORING.get(legacy, f"model {legacy}") if legacy else None
+        prior = {**prior, "params": params}
+    return prior
 
 
 def _validate_resume_compatibility(
@@ -409,7 +425,7 @@ def _validate_resume_compatibility(
             f"Delete {per_contig_dir} or run without --resume."
         )
     try:
-        prior = _json.loads(fp_path.read_text())
+        prior = _upgrade_legacy_fingerprint(_json.loads(fp_path.read_text()))
     except (OSError, _json.JSONDecodeError) as exc:
         raise RuntimeError(
             f"Cannot resume: failed to read {fp_path}: {exc}"
