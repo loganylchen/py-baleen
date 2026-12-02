@@ -1854,7 +1854,7 @@ def run_pipeline_streaming(
         available to this process divided by ``threads``.
     read_model
         ``"auto"`` (default): integrated for RNA002, dtw-hmm otherwise.
-        ``"integrated"`` (RNA002 only): the single-molecule model (signal
+        ``"integrated"`` (validated for RNA002; experimental on RNA004): the single-molecule model (signal
         level + denoised DTW + base calling) and the calibrated combined site
         test instead of the DTW / HMM stages, which are not run (no
         raw-sample pairwise DTW; ``run_hmm``, ``hmm_params`` and
@@ -1996,9 +1996,13 @@ def run_pipeline_streaming(
     if read_model == "auto":
         read_model = "integrated" if chemistry == "rna002" else "dtw-hmm"
     elif read_model == "integrated" and chemistry != "rna002":
-        raise ValueError(
-            f"read_model='integrated' is validated for RNA002 only (chemistry={chemistry!r}); "
-            "use read_model='dtw-hmm'"
+        if chemistry != "rna004":
+            raise ValueError(
+                f"read_model='integrated' needs direct-RNA data (chemistry={chemistry!r}); "
+                "use read_model='dtw-hmm'"
+            )
+        logger.warning(
+            "  The integrated read model is validated for RNA002 only; on RNA004 it is experimental"
         )
     logger.info("[Step 2/5] Read model: %s", read_model)
     if read_model == "integrated" and (hmm_params is not None or not run_hmm or legacy_scoring):

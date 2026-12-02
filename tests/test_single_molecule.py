@@ -409,13 +409,40 @@ class TestIntegratedPipeline:
         with pytest.raises(RuntimeError, match="raw_format_version"):
             _pipeline.run_pipeline_streaming(*args, resume=True, **kwargs)
 
-    def test_integrated_rejects_rna004(self, tmp_path) -> None:
+    def test_unknown_read_model_is_rejected(self, tmp_path) -> None:
         from baleen.eventalign import _pipeline
 
         a = (tmp_path / "n.bam", None, tmp_path / "n.blow5", tmp_path / "i.bam", None,
              tmp_path / "i.blow5", tmp_path / "r.fa")
         with pytest.raises(ValueError, match="read_model"):
             _pipeline.run_pipeline_streaming(*a, read_model="bogus")
+
+    def test_integrated_on_rna004_is_allowed_with_a_warning(self, tmp_path, monkeypatch, caplog) -> None:
+        from tests.test_krill_backend import TestStreamingPipelineWithKrill
+
+        from baleen.eventalign import _krill_backend as kb
+        from baleen.eventalign import _pipeline, _read_ids
+
+        class Reached(Exception):
+            pass
+
+        def stop(*_a, **_k):
+            raise Reached
+
+        monkeypatch.setattr(kb, "check_krill", lambda: "0.1.10")
+        monkeypatch.setattr(_read_ids, "compute_condition_intersection", stop)
+        p = TestStreamingPipelineWithKrill()._make_inputs(tmp_path, n_reads=4)
+        args = (p["native_bam"], None, p["native_blow5"], p["ivt_bam"], None, p["ivt_blow5"], p["ref"])
+        with caplog.at_level("WARNING", logger="baleen.eventalign._pipeline"), pytest.raises(Reached):
+            _pipeline.run_pipeline_streaming(*args, output_dir=tmp_path / "out", signal_backend="krill",
+                                             chemistry="rna004", read_model="integrated", use_cuda=False)
+        assert any("experimental" in r.message for r in caplog.records)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="baleen.eventalign._pipeline"), pytest.raises(Reached):
+            _pipeline.run_pipeline_streaming(*args, output_dir=tmp_path / "out2", signal_backend="krill",
+                                             chemistry="rna004", read_model="auto", use_cuda=False)
+        assert any("Read model: dtw-hmm" in r.getMessage() for r in caplog.records)   # the default is unchanged
+        assert not any("experimental" in r.message for r in caplog.records)
 
 
 def test_raw_outputs_for_contig_without_positions(tmp_path) -> None:
