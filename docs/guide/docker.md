@@ -11,7 +11,7 @@ repository** `py-baleen`; the variant is a tag **suffix** (`-cpu` / `-gpu`):
 
 Tags follow `<ref>-<variant>`: `latest-*` is published only from `main`;
 branch and long-SHA tags are published for every build; and semantic-version
-tags (`X.Y.Z-*`, e.g. `1.0.2-gpu`) are published when a `vX.Y.Z` release tag is
+tags (`X.Y.Z-*`, e.g. `1.1.0-gpu`) are published when a `vX.Y.Z` release tag is
 pushed. Both images bundle **krill** (signal alignment and DTW) and **f5c v1.6** and set
 `ENTRYPOINT ["baleen"]` with a `/data` working directory.
 Signal alignment runs on the CPU in both images, on purpose: the GPU is used
