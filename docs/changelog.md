@@ -4,7 +4,7 @@ This page summarises notable changes by theme; see the
 [full commit history](https://github.com/loganylchen/py-baleen/commits/main) for
 detail.
 
-## Unreleased — integrated single-molecule model and krill by default
+## v1.1.0 — integrated single-molecule model and krill by default
 
 **Defaults changed: results for RNA002 data differ from v1.0.x.** The previous
 behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
@@ -25,10 +25,13 @@ behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
   from its signal level, a denoised DTW distance to the control reads and its
   base-calling errors, and tests sites with a calibrated combination of four
   statistics. On 48 rRNA mixture comparisons site AUROC rose from 0.90 to 0.95
-  (*E. coli*) and 0.84 to 0.94 (yeast), most at low stoichiometry. On HEK293T m6A
-  (WT vs METTL3-KO, one replicate pair) it reaches 0.725 over 36,496 labelled
-  sites; on the 1,513 sites where the DTW/HMM model had been run, 0.74 against
-  0.63.
+  (*E. coli*) and 0.84 to 0.93 (yeast), most at low stoichiometry; in the four
+  runs without any modification it called 0, 0, 0 and 6 of 4,400–5,200 sites
+  (padj < 0.05). On HEK293T m6A (WT vs METTL3-KO) it reaches 0.723–0.725 AUROC
+  on two replicate pairs (36,496 and 37,941 labelled sites), 0.05 above the
+  best of five other tools (DiffErr, ELIGOS2, xPore, Nanocompore, DRUMMER) on
+  the same sites; on the 1,513 sites where the DTW/HMM model had been run, 0.74
+  against 0.63.
 - **The integrated model does not run the DTW/HMM stages**, so the raw-sample
   pairwise DTW — 71% of the run time of a 550-read contig when profiled — is
   gone; `--hmm-params`, `--no-hmm` and `--legacy-scoring` have no effect there.
@@ -45,6 +48,9 @@ behaviour is available with `--signal-backend f5c --read-model dtw-hmm`.
   per-contig scoring instead of the model version, so a run whose contigs were
   scored by an earlier version with the same scoring is finished, or re-finalised,
   with the current calibration.
+- On RNA004 the integrated model can be selected with `--read-model integrated`;
+  it is experimental there (a warning is logged) and `auto` keeps the DTW/HMM
+  model.
 - `--chemistry` (default `auto`, from the BLOW5 sampling rate) and
   `--align-threads`. With `--signal-backend f5c` on RNA004 data, `--pore rna004`
   is now passed to f5c.
